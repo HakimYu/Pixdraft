@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:math' show max;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderSliver;
 import 'error_details.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
-import '../studio_image.dart';
+import 'generated_image_actions.dart';
+import 'image_preview.dart';
 
 import '../../data/studio_store.dart';
 import 'package:file_picker/file_picker.dart';
@@ -19,12 +21,8 @@ import '../editor/image_editor_page.dart';
 import '../plugins/plugin_tools_page.dart';
 import '../../tasks/recover_downloads.dart';
 
-Rect? _shareOrigin(BuildContext? context) {
-  final box = context?.findRenderObject();
-  return box is RenderBox && box.attached && box.hasSize
-      ? box.localToGlobal(Offset.zero) & box.size
-      : null;
-}
+export 'image_preview.dart' show openImagePreview;
+
 const taskLabels = <TaskStatus, String>{
   TaskStatus.queued: '排队中', TaskStatus.running: '生成中',
   TaskStatus.done: '已完成', TaskStatus.error: '失败',
@@ -53,6 +51,14 @@ class _GalleryPageState extends State<GalleryPage> {
   final _batchMenuKey = GlobalKey();
   final _searchController = TextEditingController();
   final _scroll = ScrollController();
+  final _heroScope = Object();
+  final _resultsViewport = GlobalKey();
+  final _returnThumbnail = GlobalKey();
+  final _historyCenter = GlobalKey();
+  final _historyThumbnails = <String, OutputPosition>{};
+  OutputPosition? _returnPosition;
+  String? _historyAnchorTask;
+  double _historyViewportAnchor = 0;
   static const _gridGap = 8.0;
   static const _gridPadding = EdgeInsets.fromLTRB(12, 12, 0, 12);
   String _search = '';
@@ -130,7 +136,7 @@ class _GalleryPageState extends State<GalleryPage> {
   Future<void> _shareSelected() => _act(() async {
     final assets = {for (final t in _tasks.where((t) => _selected.contains(t.id))) for (final a in t.outputs) a.id: a}.values;
     if (assets.isEmpty) throw StateError('所选任务没有图片');
-    final origin = _shareOrigin(_batchMenuKey.currentContext);
+    final origin = shareOrigin(_batchMenuKey.currentContext);
     try {
       await shareImages(widget.store, assets, shareOrigin: origin);
     } on UnsupportedError {
@@ -140,7 +146,7 @@ class _GalleryPageState extends State<GalleryPage> {
   @override
   Widget build(BuildContext context) {
     final tasks = _visible;
-    final images = [for (final task in tasks) for (final (index, asset) in task.outputs.indexed) (task: task, asset: asset, index: index)];
+    final images = _pure ? generatedOutputs(tasks) : const <GeneratedOutput>[];
     return Scaffold(
       resizeToAvoidBottomInset: widget.composer == null,
       appBar: AppBar(title: Text(_trash ? '回收站' : widget.title ?? '作品'), actions: widget.headerActions),
@@ -199,7 +205,7 @@ class _GalleryPageState extends State<GalleryPage> {
   int _gridColumns(double viewportWidth) =>
       max(1, ((viewportWidth - _gridPadding.horizontal) / (220 + _gridGap)).ceil());
 
-  Widget _results(List<StudioTask> tasks, List<({StudioTask task, ImageAsset asset, int index})> images, double width) {
+  Widget _results(List<StudioTask> tasks, List<GeneratedOutput> images, double width) {
     if (_loading) return const Center(child: CircularProgressIndicator());
     if (tasks.isEmpty) {
       final message = _trash
@@ -221,6 +227,8 @@ class _GalleryPageState extends State<GalleryPage> {
     final Widget results;
     if (!_pure) {
       final columns = _historyColumns(width);
+      final anchor = tasks.indexWhere((task) => task.id == _historyAnchorTask);
+      final firstRow = anchor < 0 ? 0 : anchor ~/ columns;
       final rows = (tasks.length + columns - 1) ~/ columns;
       Widget row(int row) => Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -233,11 +241,28 @@ class _GalleryPageState extends State<GalleryPage> {
             ),
         ],
       );
-      results = ListView.builder(
+      results = CustomScrollView(
         controller: _scroll,
-        padding: const EdgeInsets.fromLTRB(12, 4, 0, 12),
-        itemCount: rows,
-        itemBuilder: (_, i) => row(i),
+        center: _historyCenter,
+        anchor: firstRow == 0 ? 0 : _historyViewportAnchor,
+        slivers: [
+          if (firstRow > 0)
+            SliverPadding(
+              padding: const EdgeInsets.only(left: 12, top: 4),
+              sliver: SliverList.builder(
+                itemCount: firstRow,
+                itemBuilder: (_, i) => row(firstRow - 1 - i),
+              ),
+            ),
+          SliverPadding(
+            key: _historyCenter,
+            padding: EdgeInsets.fromLTRB(12, firstRow == 0 ? 4 : 0, 0, 12),
+            sliver: SliverList.builder(
+              itemCount: rows - firstRow,
+              itemBuilder: (_, i) => row(firstRow + i),
+            ),
+          ),
+        ],
       );
     } else if (images.isEmpty) {
       results = ListView(
@@ -259,7 +284,7 @@ class _GalleryPageState extends State<GalleryPage> {
           mainAxisSpacing: _gridGap,
         ),
         itemCount: images.length,
-        itemBuilder: (_, i) => _card(images[i].task, asset: images[i].asset, outputIndex: images[i].index),
+        itemBuilder: (_, i) => _card(images[i].task, gridOutput: images[i]),
       );
     }
     return ScrollConfiguration(
@@ -279,29 +304,134 @@ class _GalleryPageState extends State<GalleryPage> {
           // 将拖动热区放在列表外，避免列表和卡片抢走手指手势。
           padding: const EdgeInsets.only(right: 32),
           child: SizedBox.expand(
+            key: _resultsViewport,
             child: RefreshIndicator(onRefresh: _reload, child: results),
           ),
         ),
       ),
     );
   }
-  Widget _card(StudioTask task, {ImageAsset? asset, int? outputIndex}) {
+  void _toggleTaskSelection(String id) {
+    setState(() {
+      if (!_selected.remove(id)) _selected.add(id);
+    });
+  }
+
+  Future<void> _openOutput(GeneratedOutput output) async {
+    await openOutputPreview(
+      context,
+      widget.store,
+      outputs: generatedOutputs(_visible),
+      initial: output,
+      heroScope: _heroScope,
+      prepareReturn: _prepareReturn,
+    );
+    if (mounted) setState(() => _returnPosition = null);
+  }
+
+  Future<void> _prepareReturn(GeneratedOutput output) async {
+    final tasks = _visible;
+    final position = output.position;
+    final task = tasks.where((task) => task.id == position.taskId).firstOrNull;
+    if (task == null ||
+        position.index >= task.outputs.length ||
+        task.outputs[position.index].id != position.assetId) {
+      return;
+    }
+    setState(() {
+      _returnPosition = position;
+      if (!_pure) {
+        if (position.index == 0) {
+          _historyThumbnails.remove(position.taskId);
+        } else {
+          _historyThumbnails[position.taskId] = position;
+        }
+      }
+    });
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || !_scroll.hasClients) return;
+
+    final viewport = _resultsViewport.currentContext?.findRenderObject() as RenderBox?;
+    if (viewport == null || viewport.size.isEmpty) return;
+    final scroll = _scroll.position;
+    if (_returnThumbnail.currentContext == null) {
+      if (_pure) {
+        final images = generatedOutputs(tasks);
+        final index = images.indexWhere((item) => item.position == position);
+        final columns = _gridColumns(viewport.size.width);
+        final stride = (viewport.size.width - _gridPadding.horizontal + _gridGap) / columns;
+        final offset = _gridPadding.top + (index ~/ columns) * stride;
+        scroll.jumpTo((offset - scroll.viewportDimension * .25)
+            .clamp(scroll.minScrollExtent, scroll.maxScrollExtent));
+      } else {
+        // 历史卡片高度不固定。以目标行重建懒加载列表的零点，
+        // 不估算前面卡片的高度，也不逐屏经过中间任务。
+        setState(() {
+          _historyAnchorTask = position.taskId;
+          _historyViewportAnchor = 0;
+        });
+        scroll.jumpTo(0);
+      }
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      if (_historyCenter.currentContext?.findRenderObject() case final RenderSliver center when !_pure) {
+        // 目标行靠近末尾时，让上方的任务填满剩余空间，避免落地后下面留出空屏。
+        final extentAfter = center.geometry!.scrollExtent;
+        final anchor = max(0.0, 1 - extentAfter / scroll.viewportDimension);
+        if (anchor > 0) {
+          setState(() => _historyViewportAnchor = anchor);
+          await WidgetsBinding.instance.endOfFrame;
+        }
+      }
+    }
+
+    if (mounted) await revealPreviewThumbnail(_returnThumbnail, _resultsViewport);
+  }
+
+  Widget _thumbnail(GeneratedOutput output) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onTap: () => _selected.isNotEmpty
+        ? _toggleTaskSelection(output.task.id)
+        : _openOutput(output),
+    child: outputHero(
+      key: _returnPosition == output.position ? _returnThumbnail : null,
+      scope: _heroScope,
+      output: output,
+      store: widget.store,
+      child: previewThumbnail(widget.store, output.asset),
+    ),
+  );
+
+  GeneratedOutput? _historyOutput(StudioTask task) {
+    if (task.outputs.isEmpty) return null;
+    final saved = _historyThumbnails[task.id];
+    final index = saved != null && saved.index < task.outputs.length &&
+        task.outputs[saved.index].id == saved.assetId ? saved.index : 0;
+    return (task: task, asset: task.outputs[index], index: index);
+  }
+
+  Widget _card(StudioTask task, {GeneratedOutput? gridOutput}) {
     final selected = _selected.contains(task.id);
     final active = task.status == TaskStatus.running || task.status == TaskStatus.queued;
-    void toggle() => setState(() { if (selected) { _selected.remove(task.id); } else { _selected.add(task.id); } });
+    void toggle() => _toggleTaskSelection(task.id);
+    final output = gridOutput ?? _historyOutput(task);
     final preview = BackgroundTasks.previews[task.id];
-    Widget image = asset != null ? assetImage(widget.store, asset) : task.outputs.isNotEmpty ? assetImage(widget.store, task.outputs.first) : preview != null && active ? Image.memory(preview, fit: BoxFit.contain, gaplessPlayback: true, errorBuilder: (_, _, _) => const Icon(Icons.image_outlined)) : Icon(active ? Icons.hourglass_top : Icons.image_outlined, color: Theme.of(context).colorScheme.outline);
+    final image = output != null
+        ? _thumbnail(output)
+        : preview != null && active
+        ? Image.memory(preview, fit: BoxFit.contain, gaplessPlayback: true, errorBuilder: (_, _, _) => const Icon(Icons.image_outlined))
+        : Icon(active ? Icons.hourglass_top : Icons.image_outlined, color: Theme.of(context).colorScheme.outline);
     final favorite = IconButton(tooltip: task.favorite ? '取消收藏' : '收藏', onPressed: () => _act(() => widget.store.updateTask(task.id, {'favorite': task.favorite ? 0 : 1})), icon: Icon(task.favorite ? Icons.favorite : Icons.favorite_border, size: 20));
-    return Card(key: ValueKey('task-${task.id}-${outputIndex ?? 'card'}'), clipBehavior: Clip.antiAlias, color: selected ? Theme.of(context).colorScheme.secondaryContainer : null, child: InkWell(
+    return Card(key: ValueKey('task-${task.id}-${gridOutput?.index ?? 'card'}'), clipBehavior: Clip.antiAlias, color: selected ? Theme.of(context).colorScheme.secondaryContainer : null, child: InkWell(
       onLongPress: toggle,
-      onTap: () { if (_selected.isNotEmpty) { toggle(); } else { _detail(task.id, assetId: asset?.id, outputIndex: outputIndex); } },
-      child: asset != null ? Stack(fit: StackFit.expand, children: [image, Positioned(top: 0, right: 0, child: favorite), if (selected) const Positioned(top: 8, left: 8, child: Icon(Icons.check_circle))]) : Column(children: [
+      onTap: gridOutput == null ? () { if (_selected.isNotEmpty) { toggle(); } else { _detail(task.id); } } : null,
+      child: gridOutput != null ? Stack(fit: StackFit.expand, children: [image, Positioned(top: 0, right: 0, child: favorite), if (selected) const Positioned(top: 8, left: 8, child: IgnorePointer(child: Icon(Icons.check_circle)))]) : Column(children: [
         Padding(padding: const EdgeInsets.all(12), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           SizedBox(width: 100, height: 112, child: Stack(children: [
-            Positioned.fill(child: Container(decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerLow, borderRadius: BorderRadius.circular(10)), clipBehavior: Clip.antiAlias, child: GestureDetector(onTap: () { if (_selected.isNotEmpty) { toggle(); } else if (task.outputs.isNotEmpty) { openImagePreview(context, widget.store, task.outputs); } else { _detail(task.id); } }, child: image))),
+            Positioned.fill(child: Container(decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerLow, borderRadius: BorderRadius.circular(10)), clipBehavior: Clip.antiAlias, child: image)),
             Positioned(top: 0, left: 0, child: favorite),
             Positioned(top: 0, right: 0, child: IconButton(tooltip: selected ? '取消选择任务' : '选择任务', onPressed: toggle, icon: Icon(selected ? Icons.check_circle : Icons.radio_button_unchecked, size: 20))),
-            if (task.outputs.length > 1) Positioned(bottom: 4, right: 4, child: Container(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2), decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(6)), child: Text('${task.outputs.length} 张', style: const TextStyle(color: Colors.white, fontSize: 11)))),
+            if (task.outputs.length > 1) Positioned(bottom: 4, right: 4, child: IgnorePointer(child: Container(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2), decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(6)), child: Text(output!.index == 0 ? '${task.outputs.length} 张' : '${output.index + 1}/${task.outputs.length}', style: const TextStyle(color: Colors.white, fontSize: 11))))),
           ])),
           const SizedBox(width: 12),
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -318,7 +448,7 @@ class _GalleryPageState extends State<GalleryPage> {
         if (active) const LinearProgressIndicator(minHeight: 2),
         Padding(padding: const EdgeInsets.fromLTRB(8, 0, 4, 4), child: Wrap(alignment: WrapAlignment.end, crossAxisAlignment: WrapCrossAlignment.center, spacing: 2, children: [
           if (!_trash) IconButton(tooltip: '复用配置', onPressed: () => widget.reuse(task.input), icon: const Icon(Icons.reply, size: 20)),
-          if (!_trash && task.outputs.isNotEmpty) IconButton(tooltip: '编辑输出', onPressed: () => _editTask(task), icon: const Icon(Icons.edit_outlined, size: 20)),
+          if (!_trash && output != null) IconButton(tooltip: '编辑输出', onPressed: () => _editGalleryOutput(output), icon: const Icon(Icons.edit_outlined, size: 20)),
           if (!_trash && active) IconButton(tooltip: '停止生成', onPressed: () => _act(() => widget.cancel(task.id)), icon: const Icon(Icons.stop_circle_outlined, size: 20)),
           if (!_trash && !active) IconButton(tooltip: '重试生成', onPressed: () => _retryTask(task), icon: const Icon(Icons.refresh, size: 20)),
           if (!active) IconButton(tooltip: _trash ? '恢复记录' : '移入回收站', onPressed: () => _taskAction(task, 'trash'), icon: Icon(_trash ? Icons.restore : Icons.delete_outline, size: 20)),
@@ -336,10 +466,9 @@ class _GalleryPageState extends State<GalleryPage> {
     final confirm = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('重新生成？'), content: const Text('会重新调用供应商并可能再次计费，已有图片会保留。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('重新生成'))]));
     if (confirm == true) await _act(() => widget.retry(task.id));
   }
-  Future<void> _editTask(StudioTask task) async {
-    final asset = task.outputs.first;
-    final result = await Navigator.push<ImageEditResult>(context, MaterialPageRoute(builder: (_) => ImageEditorPage(store: widget.store, source: asset)));
-    if (result != null && mounted) widget.reuse(GenerationInput(taskId: newId(), provider: task.input.provider, prompt: task.input.prompt, params: task.input.params, references: [asset], mask: result.mask, markup: result.markup, parentTaskId: task.id, parentAssetId: asset.id));
+  Future<void> _editGalleryOutput(GeneratedOutput output) async {
+    final result = await Navigator.push<ImageEditResult>(context, MaterialPageRoute(builder: (_) => ImageEditorPage(store: widget.store, source: output.asset)));
+    if (result != null && mounted) widget.reuse(reuseOutput(output, edit: result));
   }
   Future<void> _taskAction(StudioTask task, String action) async {
     if (action == 'detail') { await _detail(task.id); return; }
@@ -378,12 +507,11 @@ class _GalleryPageState extends State<GalleryPage> {
     if (mounted) setState(_selected.clear);
   }
   Future<void> _detail(String id, {String? assetId, int? outputIndex}) async {
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TaskDetailPage(store: widget.store, taskId: id, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel, initialAssetId: assetId, initialOutputIndex: outputIndex)));
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TaskDetailPage(store: widget.store, taskId: id, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel, initialAssetId: assetId, initialOutputIndex: outputIndex, browseTasks: () => _visible)));
   }
 }
-
 class TaskDetailPage extends StatefulWidget {
-  const TaskDetailPage({super.key, required this.store, required this.taskId, required this.reuse, required this.retry, required this.cancel, this.resumeRemote, this.initialAssetId, this.initialOutputIndex});
+  const TaskDetailPage({super.key, required this.store, required this.taskId, required this.reuse, required this.retry, required this.cancel, this.resumeRemote, this.initialAssetId, this.initialOutputIndex, this.browseTasks});
   final StudioStore store;
   final String taskId;
   final String? initialAssetId;
@@ -391,11 +519,16 @@ class TaskDetailPage extends StatefulWidget {
   final ValueChanged<GenerationInput> reuse;
   final Future<void> Function(String) retry, cancel;
   final Future<void> Function(String)? resumeRemote;
+  final List<StudioTask> Function()? browseTasks;
   @override
   State<TaskDetailPage> createState() => _TaskDetailPageState();
 }
 class _TaskDetailPageState extends State<TaskDetailPage> {
   final _outputKey = GlobalKey();
+  final _previewBox = GlobalKey();
+  final _detailViewport = GlobalKey();
+  final _heroScope = Object();
+  late String _taskId = widget.taskId;
   StudioTask? _task;
   bool _canResume = false;
   String? _error;
@@ -409,16 +542,18 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
   void initState() { super.initState(); widget.store.addListener(_load); unawaited(_load()); }
   @override
   void dispose() { widget.store.removeListener(_load); _pagerController?.dispose(); super.dispose(); }
-  Future<void> _load() async {
+  Future<void> _load({OutputPosition? landing}) async {
     final revision = ++_loadRevision;
     try {
-      final task = await widget.store.task(widget.taskId);
+      final task = await widget.store.task(_taskId);
       final canResume = widget.resumeRemote != null && task != null && task.deletedAt == null &&
           ([TaskStatus.error, TaskStatus.partialError, TaskStatus.interrupted].contains(task.status)) &&
           (await widget.store.remoteCheckpoints(task.id, task.attempt)).isNotEmpty;
       if (!mounted || revision != _loadRevision) return;
       setState(() {
-        if (!_positioned && task != null) {
+        if (landing != null && task != null) {
+          _index = _landingIndex(task, landing);
+        } else if (!_positioned && task != null) {
           _positioned = true;
           final at = widget.initialOutputIndex ?? task.outputs.indexWhere((a) => a.id == widget.initialAssetId);
           _index = at < 0 ? 0 : at;
@@ -438,6 +573,44 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
       if (mounted && revision == _loadRevision) setState(() => _error = '无法读取任务');
     }
   }
+  int _landingIndex(StudioTask task, OutputPosition landing) =>
+      landing.index < task.outputs.length && task.outputs[landing.index].id == landing.assetId
+          ? landing.index
+          : 0;
+
+  Future<void> _prepareReturn(GeneratedOutput output) async {
+    final landing = output.position;
+    if (_taskId != landing.taskId) {
+      _taskId = landing.taskId;
+      await _load(landing: landing);
+    } else if (_task case final task?) {
+      setState(() => _index = _landingIndex(task, landing));
+    }
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || _pagerController?.hasClients != true) return;
+    final page = _index + (_task!.outputs.length > 1 ? 1 : 0);
+    if (_pager.page?.round() != page) {
+      _pager.jumpToPage(page);
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    if (mounted) await revealPreviewThumbnail(_previewBox, _detailViewport);
+  }
+
+  Future<void> _openOutput(GeneratedOutput output) {
+    final filtered = widget.browseTasks?.call();
+    final tasks = filtered != null && filtered.any((task) => task.id == output.task.id)
+        ? filtered.map((task) => task.id == output.task.id ? output.task : task)
+        : [output.task];
+    return openOutputPreview(
+      context,
+      widget.store,
+      outputs: generatedOutputs(tasks),
+      initial: output,
+      heroScope: _heroScope,
+      prepareReturn: _prepareReturn,
+    );
+  }
+
   Future<void> _saveImage(ImageAsset asset) async {
     if (_saving) return;
     setState(() { _saving = true; _error = null; });
@@ -484,7 +657,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
       ]),
     ];
     final more = <Widget>[
-      if (task.input.parentTaskId != null) ListTile(leading: const Icon(Icons.account_tree_outlined), title: const Text('查看来源任务'), onTap: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => TaskDetailPage(store: widget.store, taskId: task.input.parentTaskId!, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel)))),
+      if (task.input.parentTaskId != null) ListTile(leading: const Icon(Icons.account_tree_outlined), title: const Text('查看来源任务'), onTap: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => TaskDetailPage(store: widget.store, taskId: task.input.parentTaskId!, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel, browseTasks: widget.browseTasks)))),
       ExpansionTile(title: const Text('参数快照'), children: [SelectableText(const JsonEncoder.withIndent('  ').convert(task.input.toJson()))]),
     ];
     return Scaffold(
@@ -495,7 +668,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
           key: _outputKey,
           child: _outputSection(task, previewHeight: wide ? (constraints.maxHeight - 144).clamp(180.0, 760.0) : 360),
         );
-        return ListView(padding: const EdgeInsets.all(16), children: [
+        return ListView(key: _detailViewport, padding: const EdgeInsets.all(16), children: [
           if (wide)
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Expanded(child: output!),
@@ -511,9 +684,29 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
     final outputs = task.outputs;
     final index = _index < outputs.length ? _index : outputs.length - 1;
     final asset = outputs[index];
+    final output = (task: task, asset: asset, index: index);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const SizedBox(height: 16),
-      SizedBox(height: previewHeight, child: _loopingPages(controller: _pager, count: outputs.length, onChanged: (value) => setState(() => _index = value), itemBuilder: (_, i) => GestureDetector(onTap: () => openImagePreview(context, widget.store, outputs, initialIndex: i), child: assetImage(widget.store, outputs[i])))),
+      SizedBox(
+        key: _previewBox,
+        height: previewHeight,
+        child: loopingImagePages(
+          controller: _pager,
+          count: outputs.length,
+          onChanged: (value) => setState(() => _index = value),
+          itemBuilder: (_, i, page) {
+            final item = (task: task, asset: outputs[i], index: i);
+            final image = previewThumbnail(widget.store, item.asset);
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _openOutput(item),
+              child: page == (outputs.length > 1 ? i + 1 : 0)
+                  ? outputHero(scope: _heroScope, output: item, store: widget.store, child: image)
+                  : image,
+            );
+          },
+        ),
+      ),
       if (outputs.length > 1) Row(mainAxisAlignment: MainAxisAlignment.center, children: [
         IconButton(tooltip: '上一张', onPressed: () => _pager.previousPage(duration: const Duration(milliseconds: 200), curve: Curves.easeOut), icon: const Icon(Icons.chevron_left)),
         Text('${index + 1}/${outputs.length}'),
@@ -524,138 +717,27 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
         if (supportsFileShare) Builder(builder: (anchorContext) => TextButton.icon(
           onPressed: () => _action(() async {
             try {
-              await shareImages(widget.store, [asset], shareOrigin: _shareOrigin(anchorContext));
+              await shareImages(widget.store, [asset], shareOrigin: shareOrigin(anchorContext));
             } on UnsupportedError {
               if (mounted) setState(() => _error = fileShareAlternative);
             }
           }),
           icon: const Icon(Icons.ios_share), label: const Text('分享 / 导出'),
         )),
-        TextButton.icon(onPressed: () { widget.reuse(GenerationInput(taskId: newId(), provider: task.input.provider, prompt: task.input.prompt, params: task.input.params, references: [asset], parentTaskId: task.id, parentAssetId: asset.id)); Navigator.pop(context); }, icon: const Icon(Icons.add_photo_alternate_outlined), label: const Text('作为参考图')),
-        TextButton.icon(onPressed: () => _editOutput(task, asset), icon: const Icon(Icons.draw_outlined), label: const Text('编辑这张')),
+        TextButton.icon(onPressed: () => _reuseOutput(output), icon: const Icon(Icons.add_photo_alternate_outlined), label: const Text('作为参考图')),
+        TextButton.icon(onPressed: () => _editOutput(output), icon: const Icon(Icons.draw_outlined), label: const Text('编辑这张')),
         if (!kIsWeb) TextButton.icon(onPressed: () => _openPluginToolsFor(asset), icon: const Icon(Icons.tune), label: const Text('本地处理')),
       ]),
     ]);
   }
   void _openPluginToolsFor(ImageAsset asset) => Navigator.push<void>(context, MaterialPageRoute(builder: (_) => PluginToolsPage(store: widget.store, initialImages: [asset])));
-  Future<void> _editOutput(StudioTask task, ImageAsset asset) async {
-    final result = await Navigator.push<ImageEditResult>(context, MaterialPageRoute(builder: (_) => ImageEditorPage(store: widget.store, source: asset)));
-    if (result == null || !mounted) return;
-    widget.reuse(GenerationInput(taskId: newId(), provider: task.input.provider, prompt: task.input.prompt, params: task.input.params, references: [asset], mask: result.mask, markup: result.markup, parentTaskId: task.id, parentAssetId: asset.id));
+  void _reuseOutput(GeneratedOutput output, {ImageEditResult? edit}) {
+    widget.reuse(reuseOutput(output, edit: edit));
     Navigator.pop(context);
   }
-}
-
-void openImagePreview(BuildContext context, StudioStore store, List<ImageAsset> assets, {int initialIndex = 0}) {
-  if (assets.isEmpty) return;
-  Navigator.push(context, MaterialPageRoute<void>(builder: (_) => _ImageViewer(store: store, assets: assets, initialIndex: initialIndex)));
-}
-
-class _ImageViewer extends StatefulWidget {
-  const _ImageViewer({required this.store, required this.assets, required this.initialIndex});
-  final StudioStore store;
-  final List<ImageAsset> assets;
-  final int initialIndex;
-  @override
-  State<_ImageViewer> createState() => _ImageViewerState();
-}
-class _ImageViewerState extends State<_ImageViewer> {
-  late final PageController _pager = PageController(initialPage: widget.initialIndex + (widget.assets.length > 1 ? 1 : 0));
-  late int _index = widget.initialIndex;
-  @override
-  void dispose() { _pager.dispose(); super.dispose(); }
-  @override
-  Widget build(BuildContext context) {
-    final assets = widget.assets;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(fit: StackFit.expand, children: [
-        _loopingPages(controller: _pager, count: assets.length, physics: const NeverScrollableScrollPhysics(), onChanged: (i) => setState(() => _index = i), itemBuilder: (_, i) => _ZoomableImage(key: ValueKey('$i-$_index'), store: widget.store, asset: assets[i], onSwipe: (next) {
-          if (assets.length < 2) return;
-          if (next) {
-            _pager.nextPage(duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
-          } else {
-            _pager.previousPage(duration: const Duration(milliseconds: 200), curve: Curves.easeOut);
-          }
-        })),
-        SafeArea(child: Align(alignment: Alignment.topLeft, child: Padding(padding: const EdgeInsets.all(12), child: IconButton.filled(tooltip: '关闭预览', onPressed: () => Navigator.pop(context), icon: const Icon(Icons.close))))),
-        if (assets.length > 1) SafeArea(child: Align(alignment: Alignment.bottomCenter, child: Padding(padding: const EdgeInsets.all(12), child: Row(mainAxisSize: MainAxisSize.min, children: [
-          IconButton.filledTonal(tooltip: '上一张', onPressed: () => _pager.previousPage(duration: const Duration(milliseconds: 200), curve: Curves.easeOut), icon: const Icon(Icons.chevron_left)),
-          Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Text('${_index + 1}/${assets.length}', style: const TextStyle(color: Colors.white))),
-          IconButton.filledTonal(tooltip: '下一张', onPressed: () => _pager.nextPage(duration: const Duration(milliseconds: 200), curve: Curves.easeOut), icon: const Icon(Icons.chevron_right)),
-        ])))),
-      ]),
-    );
+  Future<void> _editOutput(GeneratedOutput output) async {
+    final result = await Navigator.push<ImageEditResult>(context, MaterialPageRoute(builder: (_) => ImageEditorPage(store: widget.store, source: output.asset)));
+    if (result == null || !mounted) return;
+    _reuseOutput(output, edit: result);
   }
 }
-
-// 两端各补一张对应图片，滑动结束后归位，避免循环时跨过中间图片。
-Widget _loopingPages({required PageController controller, required int count, required ValueChanged<int> onChanged, required IndexedWidgetBuilder itemBuilder, ScrollPhysics? physics}) {
-  final looping = count > 1;
-  return NotificationListener<ScrollEndNotification>(
-    onNotification: (notification) {
-      if (notification.depth == 0 && looping) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!controller.hasClients) return;
-          final page = controller.page?.round();
-          if (page == 0) controller.jumpToPage(count);
-          if (page == count + 1) controller.jumpToPage(1);
-        });
-      }
-      return false;
-    },
-    child: PageView.builder(controller: controller, physics: physics, itemCount: looping ? count + 2 : count, onPageChanged: (i) => onChanged(looping ? (i - 1) % count : i), itemBuilder: (context, i) => itemBuilder(context, looping ? (i - 1) % count : i)),
-  );
-}
-
-/// 统一由缩放手势处理图片操作，避免与 PageView 争抢单指、双指手势。
-class _ZoomableImage extends StatefulWidget {
-  const _ZoomableImage({super.key, required this.store, required this.asset, required this.onSwipe});
-  final StudioStore store;
-  final ImageAsset asset;
-  final ValueChanged<bool> onSwipe;
-  @override
-  State<_ZoomableImage> createState() => _ZoomableImageState();
-}
-class _ZoomableImageState extends State<_ZoomableImage> {
-  final _transform = TransformationController();
-  Offset _drag = Offset.zero;
-  Offset _doubleTapPosition = Offset.zero;
-  bool _swiping = false;
-  bool get _zoomed => _transform.value.getMaxScaleOnAxis() > 1.01;
-  @override
-  void dispose() { _transform.dispose(); super.dispose(); }
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-    onDoubleTapDown: (details) => _doubleTapPosition = details.localPosition,
-    onDoubleTap: () {
-      _transform.value = _zoomed ? Matrix4.identity() : (Matrix4.identity()
-        ..translateByDouble(-_doubleTapPosition.dx * 2, -_doubleTapPosition.dy * 2, 0, 1)
-        ..scaleByDouble(3, 3, 1, 1));
-    },
-    child: InteractiveViewer(
-      transformationController: _transform,
-      minScale: 1,
-      maxScale: 8,
-      onInteractionStart: (details) {
-        _drag = Offset.zero;
-        _swiping = !_zoomed && details.pointerCount == 1;
-      },
-      onInteractionUpdate: (details) {
-        if (details.pointerCount != 1 || _zoomed) _swiping = false;
-        if (_swiping) _drag += details.focalPointDelta;
-      },
-      onInteractionEnd: (details) {
-        if (_swiping && _drag.dx.abs() > _drag.dy.abs() &&
-            (_drag.dx.abs() > 60 || (_drag.dx.abs() > 20 && details.velocity.pixelsPerSecond.dx.abs() > 500))) {
-          widget.onSwipe(_drag.dx < 0);
-        }
-        if (!_zoomed) _transform.value = Matrix4.identity();
-        _swiping = false;
-      },
-      child: SizedBox.expand(child: assetImage(widget.store, widget.asset, full: true)),
-    ),
-  );
-}
-Widget assetImage(StudioStore store, ImageAsset asset, {bool full = false}) =>
-    StudioImage(store: store, asset: asset, cacheWidth: full ? null : 640);

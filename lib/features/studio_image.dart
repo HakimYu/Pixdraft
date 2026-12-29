@@ -13,6 +13,7 @@ class StudioImage extends StatefulWidget {
     this.fit = BoxFit.contain,
     this.cacheWidth,
     this.semanticLabel,
+    this.useThumbnailWhileLoading = false,
   });
 
   final StudioStore store;
@@ -20,6 +21,7 @@ class StudioImage extends StatefulWidget {
   final BoxFit fit;
   final int? cacheWidth;
   final String? semanticLabel;
+  final bool useThumbnailWhileLoading;
 
   @override
   State<StudioImage> createState() => _StudioImageState();
@@ -97,6 +99,17 @@ class _StudioImageState extends State<StudioImage> {
       fit: widget.fit,
       cacheWidth: widget.cacheWidth,
       semanticLabel: widget.semanticLabel,
+      frameBuilder: widget.useThumbnailWhileLoading
+          ? (_, child, frame, synchronous) => frame != null || synchronous
+                ? child
+                : StudioImage(
+                    store: widget.store,
+                    asset: widget.asset,
+                    fit: widget.fit,
+                    cacheWidth: 640,
+                    semanticLabel: widget.semanticLabel,
+                  )
+          : null,
       errorBuilder: (_, _, _) => _error,
     );
   }

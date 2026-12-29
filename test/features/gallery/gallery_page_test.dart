@@ -3,11 +3,13 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/features/editor/editor_export.dart';
 import 'package:image_gen/features/gallery/gallery_page.dart';
+import 'package:image_gen/features/gallery/image_preview.dart';
 import 'package:image_gen/models/models.dart';
 import 'package:sqflite/sqflite.dart';
 
@@ -64,7 +66,8 @@ final _provider = ProviderConfig(
   baseUrl: 'https://api.example.com/v1',
 );
 
-String _hash(String id) => id.padRight(64, '0');
+String _hash(String id) =>
+    id.codeUnits.map((unit) => unit.toRadixString(16)).join().padRight(64, '0');
 
 ImageAsset _asset(String id) => ImageAsset(
   id: id,
@@ -81,12 +84,14 @@ StudioTask _task(
   String prompt = '一只猫',
   TaskStatus status = TaskStatus.done,
   List<ImageAsset> outputs = const [],
+  List<ImageAsset> references = const [],
 }) => StudioTask(
   input: GenerationInput(
     taskId: id,
     provider: _provider,
     prompt: prompt,
     params: const GenerationParams(),
+    references: references,
   ),
   status: status,
   createdAt: DateTime(2026, 1, 1),
@@ -105,19 +110,25 @@ Future<_Harness> _pump(
   bool settle = true,
   Directory? root,
   TargetPlatform? platform,
+  bool recordFrames = false,
 }) async {
   final harness = _Harness();
-  await tester.pumpWidget(
-    MaterialApp(
-      theme: ThemeData(platform: platform),
+  final app = MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        platform: platform,
+        fontFamily: recordFrames && _evidenceFont != null ? 'Evidence' : null,
+      ),
       home: GalleryPage(
         store: _FakeStore(tasks, root),
         reuse: harness.reused.add,
         retry: (id) async => harness.retried.add(id),
         cancel: (id) async => harness.cancelled.add(id),
       ),
-    ),
-  );
+    );
+  await tester.pumpWidget(recordFrames
+      ? RepaintBoundary(key: _evidenceKey, child: app)
+      : app);
   if (settle) {
     await tester.pumpAndSettle();
   } else {
@@ -126,6 +137,92 @@ Future<_Harness> _pump(
     await tester.pump(const Duration(milliseconds: 300));
   }
   return harness;
+}
+
+final _evidenceDir = Platform.environment['PIXDRAFT_PREVIEW_EVIDENCE'];
+final _evidenceFont = Platform.environment['PIXDRAFT_PREVIEW_FONT'];
+const _evidenceKey = ValueKey('preview-evidence');
+
+Future<void> _saveFrame(WidgetTester tester, String name) async {
+  if (_evidenceDir == null) return;
+  final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(_evidenceKey));
+  await tester.runAsync(() async {
+    final image = await boundary.toImage(pixelRatio: 1);
+    try {
+      final png = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+      await File('$_evidenceDir/$name.png').writeAsBytes(png.buffer.asUint8List());
+    } finally {
+      image.dispose();
+    }
+  });
+}
+
+Finder _flight(String taskId, String assetId, int index) => find.byKey(
+  ValueKey(('output-flight', (taskId: taskId, assetId: assetId, index: index))),
+);
+
+Finder _thumbnail(String taskId, String assetId, int index) =>
+    find.byWidgetPredicate((widget) {
+      if (widget is! Hero) return false;
+      return switch (widget.tag) {
+        (_, final OutputPosition position) =>
+          position == (taskId: taskId, assetId: assetId, index: index),
+        _ => false,
+      };
+    });
+
+Future<void> _paintSample(Directory root, String name, Color color, Size size) async {
+  final recorder = ui.PictureRecorder();
+  final canvas = Canvas(recorder);
+  // 本地绘制的测试图。尺寸和颜色不同，可从画面分辨输出位置。
+  final bounds = Offset.zero & size;
+  canvas.drawRect(bounds, Paint()..shader = const LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Color(0xff35425f), Color(0xffe2a37d)],
+  ).createShader(bounds));
+  canvas.drawCircle(Offset(size.width * .7, size.height * .27), size.shortestSide * .11,
+      Paint()..color = const Color(0xffffdfb4));
+  canvas.drawPath(Path()
+    ..moveTo(0, size.height * .68)
+    ..lineTo(size.width * .29, size.height * .33)
+    ..lineTo(size.width * .53, size.height * .64)
+    ..lineTo(size.width * .75, size.height * .46)
+    ..lineTo(size.width, size.height * .72)
+    ..lineTo(size.width, size.height)
+    ..lineTo(0, size.height)
+    ..close(), Paint()..color = color);
+  final picture = recorder.endRecording();
+  final image = await picture.toImage(size.width.toInt(), size.height.toInt());
+  final png = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+  await File('${root.path}/${_asset(name).path}').writeAsBytes(png.buffer.asUint8List());
+  image.dispose();
+  picture.dispose();
+}
+
+Future<void> _decodeSamples(WidgetTester tester, Directory root, List<String> ids) async {
+  await tester.runAsync(() async {
+    for (final id in ids) {
+      final image = FileImage(File('${root.path}/${_asset(id).path}'));
+      for (final provider in [ResizeImage.resizeIfNeeded(640, null, image), image]) {
+        final stream = provider.resolve(ImageConfiguration.empty);
+        final ready = Completer<void>();
+        final listener = ImageStreamListener(
+          (info, _) {
+            info.dispose();
+            ready.complete();
+          },
+          onError: (error, stack) => ready.completeError(error, stack),
+        );
+        stream.addListener(listener);
+        try {
+          await ready.future;
+        } finally {
+          stream.removeListener(listener);
+        }
+      }
+    }
+  });
 }
 
 /// 详情页比默认 800x600 高，放大视口避免测试里滚动翻页控件。
@@ -287,15 +384,17 @@ void main() {
     expect(pager.controller!.page, 2);
     expect(tester.takeException(), isNull);
   });
-  testWidgets('详情和全屏首尾可用按钮及滑动循环，图片操作跟随当前页', (tester) async {
+  testWidgets('详情保留循环，灯箱到筛选范围首尾停止，详情操作跟随返回页', (tester) async {
     _tallView(tester);
     final harness = await _pump(tester, tasks: [_task('t1', outputs: [_asset('a1'), _asset('a2'), _asset('a3')])]);
     await tester.tap(find.text('一只猫'));
     await tester.pumpAndSettle();
-    Future<void> turn(String label, String counter) async {
-      await tester.tap(find.byTooltip(label));
+    final viewer = find.ancestor(of: find.byType(InteractiveViewer), matching: find.byType(Scaffold));
+    Finder viewerItem(Finder finder) => find.descendant(of: viewer, matching: finder);
+    Future<void> turn(String label, String counter, {bool fullscreen = false}) async {
+      await tester.tap(fullscreen ? viewerItem(find.byTooltip(label)) : find.byTooltip(label));
       await tester.pumpAndSettle();
-      expect(find.text(counter), findsOneWidget);
+      expect(fullscreen ? viewerItem(find.text(counter)) : find.text(counter), findsOneWidget);
     }
     await turn('上一张', '3/3');
     tester.view.physicalSize = const Size(1200, 1000);
@@ -315,22 +414,18 @@ void main() {
     expect(find.text('1/3'), findsOneWidget);
     await tester.tap(find.descendant(of: find.byType(PageView), matching: find.byType(Image)).first);
     await tester.pumpAndSettle();
-    await turn('上一张', '3/3');
-    await turn('下一张', '1/3');
-    await tester.fling(find.byType(PageView), const Offset(300, 0), 1000);
+    final pages = viewerItem(find.byType(PageView));
+    await tester.fling(pages, const Offset(300, 0), 1000);
     await tester.pumpAndSettle();
-    expect(find.text('3/3'), findsOneWidget);
-    await tester.fling(find.byType(PageView), const Offset(-300, 0), 1000);
+    expect(viewerItem(find.text('1/3')), findsOneWidget);
+    await turn('下一张', '2/3', fullscreen: true);
+    await turn('下一张', '3/3', fullscreen: true);
+    await tester.fling(pages, const Offset(-300, 0), 1000);
     await tester.pumpAndSettle();
-    expect(find.text('1/3'), findsOneWidget);
-    for (var i = 0; i < 2; i++) {
-      await turn('下一张', '2/3');
-      await turn('下一张', '3/3');
-      await turn('下一张', '1/3');
-    }
+    expect(viewerItem(find.text('3/3')), findsOneWidget);
     await tester.tap(find.byTooltip('关闭预览'));
     await tester.pumpAndSettle();
-    await turn('上一张', '3/3');
+    expect(find.text('3/3'), findsOneWidget);
     await tester.tap(find.text('作为参考图'));
     await tester.pumpAndSettle();
     expect(harness.reused.single.parentAssetId, 'a3');
@@ -362,7 +457,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('2/2'), findsOneWidget);
     await doubleTap();
-    await tester.tap(find.byTooltip('下一张'));
+    await tester.tap(find.byTooltip('上一张'));
     await tester.pumpAndSettle();
     expect(find.text('1/2'), findsOneWidget);
     expect(image().transformationController!.value.getMaxScaleOnAxis(), 1);
@@ -450,6 +545,20 @@ void main() {
     await assets.create();
     // 编辑输出需要真实 PNG 才能进入编辑器画布。
     await File('${assets.path}/${_hash('a1')}.png').writeAsBytes(await encodeMask(40, 30, const Rect.fromLTRB(.4, .4, .6, .6)));
+    await _paintSample(root, 'mist', const Color(0xff365c66), const Size(640, 440));
+    await _paintSample(root, 'ember', const Color(0xffa14c45), const Size(450, 640));
+    await _paintSample(root, 'tide', const Color(0xff446d75), const Size(640, 380));
+    await _paintSample(root, 'fern', const Color(0xff567346), const Size(520, 620));
+    if (_evidenceDir case final directory?) {
+      await Directory(directory).create(recursive: true);
+      await (FontLoader('MaterialIcons')
+        ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
+      if (_evidenceFont case final font?) {
+        await (FontLoader('Evidence')
+          ..addFont(File(font).readAsBytes().then(ByteData.sublistView)))
+          .load();
+      }
+    }
   });
 
   tearDownAll(() => root.delete(recursive: true));
@@ -656,7 +765,160 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('2/3'), findsOneWidget);
-    expect(find.text('一只猫'), findsOneWidget);
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+  });
+
+  testWidgets('历史灯箱按筛选和轮内顺序双向翻图，系统返回飞向跨屏末图', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 760);
+    addTearDown(tester.view.reset);
+    await _decodeSamples(tester, root, ['mist', 'ember', 'tide', 'fern']);
+    await _pump(tester, root: root, recordFrames: true, tasks: [
+      _task('coast', prompt: '样本 · 雾海', outputs: [_asset('mist'), _asset('ember')], references: [_asset('a1')]),
+      _task('excluded', prompt: '筛选外的任务', outputs: [_asset('a1')]),
+      for (var i = 0; i < 35; i++) _task('empty-$i', prompt: '样本 · 无输出 $i'),
+      _task('ridge', prompt: '样本 · 林色', outputs: [_asset('tide'), _asset('fern')]),
+    ]);
+    await tester.enterText(find.byType(TextField), '样本');
+    FocusManager.instance.primaryFocus?.unfocus();
+    await tester.pumpAndSettle();
+    final original = _thumbnail('coast', 'mist', 0);
+    final origin = tester.getRect(original);
+    await _saveFrame(tester, '01-history');
+
+    await tester.tap(original);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 105));
+    final opening = _flight('coast', 'mist', 0);
+    expect(opening, findsOneWidget);
+    expect(tester.getRect(opening).width, inExclusiveRange(origin.width, 390));
+    await _saveFrame(tester, '02-open-mid');
+    await tester.pumpAndSettle();
+    expect(find.text('1/4'), findsOneWidget);
+
+    final photo = find.byType(InteractiveViewer);
+    Future<void> swipe(double dx, String page) async {
+      await tester.fling(photo, Offset(dx, 0), 850);
+      await tester.pumpAndSettle();
+      expect(find.text(page), findsOneWidget);
+    }
+    await swipe(-190, '2/4');
+    await swipe(-190, '3/4');
+    await swipe(190, '2/4');
+    await swipe(-190, '3/4');
+    await swipe(-190, '4/4');
+    await swipe(-190, '4/4');
+
+    final card = find.byKey(const ValueKey('task-ridge-card'));
+    expect(card, findsNothing); // 远处目标尚未被懒加载
+    await tester.binding.handlePopRoute();
+    final closing = _flight('ridge', 'fern', 1);
+    for (var i = 0; i < 6 && closing.evaluate().isEmpty; i++) {
+      await tester.pump();
+    }
+    await tester.pump(const Duration(milliseconds: 95));
+    expect(closing, findsOneWidget);
+    final landed = find.descendant(of: card, matching: _thumbnail('ridge', 'fern', 1));
+    final end = tester.getRect(landed);
+    final midway = tester.getRect(closing);
+    expect(midway.width, inExclusiveRange(end.width, 390));
+    expect(_flight('coast', 'mist', 0), findsNothing);
+    await _saveFrame(tester, '03-cross-screen-close-mid');
+    await tester.pumpAndSettle();
+    expect(card.hitTestable(), findsOneWidget);
+    expect(tester.getBottomRight(card).dy, greaterThan(700));
+    expect(landed.hitTestable(), findsOneWidget);
+    expect(find.descendant(of: card, matching: find.text('2/2')), findsOneWidget);
+    expect(find.text('样本'), findsOneWidget); // 筛选和视图保持不变
+    expect(find.byType(GridView), findsNothing);
+    await _saveFrame(tester, '04-history-landed');
+    final scroll = tester.widget<RawScrollbar>(find.byType(RawScrollbar)).controller!;
+    expect(scroll.position.minScrollExtent, lessThan(-1000));
+    await tester.drag(landed, const Offset(0, 210));
+    await tester.pumpAndSettle();
+    expect(scroll.offset, lessThan(0)); // 新锚点上方的历史仍可浏览
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('纯图灯箱跨屏缩回当前输出所在的网格', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 760);
+    addTearDown(tester.view.reset);
+    await _decodeSamples(tester, root, ['mist', 'ember', 'tide', 'fern']);
+    await _pump(tester, root: root, recordFrames: true, tasks: [
+      _task('coast', prompt: '样本 · 雾海', outputs: [_asset('mist'), _asset('ember')]),
+      _task('ridge', prompt: '样本 · 林色', outputs: [
+        for (var i = 0; i < 21; i++) _asset('tide'),
+        _asset('fern'),
+      ]),
+    ]);
+    await tester.tap(find.byTooltip('纯图模式'));
+    await tester.pumpAndSettle();
+
+    final second = _thumbnail('coast', 'ember', 1);
+    await tester.tap(second);
+    await tester.pumpAndSettle();
+    expect(find.text('2/24'), findsOneWidget);
+    final viewer = find.byType(InteractiveViewer);
+    await tester.fling(viewer, const Offset(-190, 0), 850);
+    await tester.pumpAndSettle();
+    expect(find.text('3/24'), findsOneWidget);
+    for (var page = 4; page <= 24; page++) {
+      await tester.tap(find.byTooltip('下一张'));
+      await tester.pumpAndSettle();
+      expect(find.text('$page/24'), findsOneWidget);
+    }
+
+    final targetCard = find.byKey(const ValueKey('task-ridge-21'));
+    expect(targetCard, findsNothing);
+    await tester.tap(find.byTooltip('关闭预览'));
+    final closing = _flight('ridge', 'fern', 21);
+    for (var i = 0; i < 6 && closing.evaluate().isEmpty; i++) {
+      await tester.pump();
+    }
+    await tester.pump(const Duration(milliseconds: 95));
+    expect(closing, findsOneWidget);
+    await _saveFrame(tester, '07-grid-close-mid');
+    await tester.pumpAndSettle();
+    expect(targetCard.hitTestable(), findsOneWidget);
+    expect(find.byType(GridView), findsOneWidget);
+
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('iOS 边缘返回由正在查看的图片飞回历史缩略图', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 760);
+    addTearDown(tester.view.reset);
+    await _decodeSamples(tester, root, ['mist', 'ember']);
+    await _pump(tester, root: root, platform: TargetPlatform.iOS, tasks: [
+      _task('coast', outputs: [_asset('mist'), _asset('ember')]),
+    ]);
+    await tester.tap(_thumbnail('coast', 'mist', 0));
+    await tester.pumpAndSettle();
+    await tester.fling(find.byType(InteractiveViewer), const Offset(-190, 0), 850);
+    await tester.pumpAndSettle();
+    expect(find.text('2/2'), findsOneWidget);
+    final photo = find.byType(InteractiveViewer);
+    await tester.tap(photo);
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(photo);
+    await tester.pumpAndSettle();
+    expect(tester.widget<InteractiveViewer>(photo).transformationController!.value.getMaxScaleOnAxis(), 3);
+    await tester.flingFrom(const Offset(8, 420), const Offset(175, 0), 880);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('关闭预览'), findsNothing);
+    final second = _thumbnail('coast', 'ember', 1);
+    expect(second.hitTestable(), findsOneWidget);
+    await tester.tap(second);
+    await tester.pumpAndSettle();
+    await tester.fling(find.byType(InteractiveViewer), const Offset(190, 0), 850);
+    await tester.pumpAndSettle();
+    expect(find.text('1/2'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭预览'));
+    await tester.pumpAndSettle();
+    expect(_thumbnail('coast', 'mist', 0).hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('详情用按钮和滑动连续浏览多个输出', (tester) async {
@@ -684,12 +946,13 @@ void main() {
     expect(find.text('2/3'), findsOneWidget);
   });
 
-  testWidgets('详情打开全屏预览并沿用当前输出连续浏览', (tester) async {
+  testWidgets('详情从当前输出进入灯箱，跨轮后回到对应任务和输出', (tester) async {
     _tallView(tester);
     await _pump(
       tester,
       tasks: [
         _task('t1', outputs: [_asset('a1'), _asset('a2'), _asset('a3')]),
+        _task('t2', prompt: '海边', outputs: [_asset('b1'), _asset('b2')]),
       ],
     );
     await tester.tap(find.text('一只猫'));
@@ -706,7 +969,7 @@ void main() {
 
     final viewer = find.byType(Scaffold).last;
     expect(
-      find.descendant(of: viewer, matching: find.text('2/3')),
+      find.descendant(of: viewer, matching: find.text('2/5')),
       findsOneWidget,
     );
 
@@ -715,13 +978,21 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(
-      find.descendant(of: viewer, matching: find.text('3/3')),
+      find.descendant(of: viewer, matching: find.text('3/5')),
       findsOneWidget,
     );
 
+    await tester.tap(find.descendant(of: viewer, matching: find.byTooltip('下一张')));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: viewer, matching: find.text('4/5')), findsOneWidget);
+    await tester.tap(find.descendant(of: viewer, matching: find.byTooltip('下一张')));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: viewer, matching: find.text('5/5')), findsOneWidget);
+
     await tester.tap(find.byTooltip('关闭预览'));
     await tester.pumpAndSettle();
-    expect(find.text('2/3'), findsOneWidget);
+    expect(find.text('海边'), findsOneWidget);
+    expect(find.text('2/2'), findsOneWidget);
     expect(find.byType(PageView), findsOneWidget);
   });
 
