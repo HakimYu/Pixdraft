@@ -622,8 +622,13 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 860;
+        final topSafe = MediaQuery.paddingOf(context).top;
         final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
         final bottomSafe = MediaQuery.paddingOf(context).bottom;
+        final sheetHeight = (constraints.maxHeight - topSafe - bottomInset)
+            .clamp(0.0, constraints.maxHeight);
+        final minimumExtent = ((96 + bottomSafe) / sheetHeight).clamp(.12, .5);
+        final initialExtent = _canCollapse ? .5 : minimumExtent;
         return PopScope(
           canPop: wide || !_canCollapse,
           onPopInvokedWithResult: (didPop, _) {
@@ -650,7 +655,19 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                     icon: const Icon(Icons.settings_outlined),
                   ),
                 ],
-                composer: wide ? null : SizedBox(height: 96 + bottomSafe),
+                // 让历史视口停在面板上方，滑块不会被展开的面板挡住。
+                composer: wide
+                    ? null
+                    : ListenableBuilder(
+                        listenable: _sheet,
+                        builder: (_, _) => SizedBox(
+                          height: bottomInset +
+                              sheetHeight *
+                                  (_sheet.isAttached
+                                      ? _sheet.size
+                                      : initialExtent),
+                        ),
+                      ),
                 sidebar: wide
                     ? SizedBox(
                         width: (constraints.maxWidth * .32).clamp(340.0, 420.0),
@@ -667,14 +684,11 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                       child: LayoutBuilder(
                         builder: (context, constraints) {
                           _sheetHeight = constraints.maxHeight;
-                          _minimumExtent = ((96 + bottomSafe) / _sheetHeight)
-                              .clamp(.12, .5);
+                          _minimumExtent = minimumExtent;
                           return DraggableScrollableSheet(
                             key: const ValueKey('persistent-composer'),
                             controller: _sheet,
-                            initialChildSize: _canCollapse
-                                ? .5
-                                : _minimumExtent,
+                            initialChildSize: initialExtent,
                             minChildSize: _minimumExtent,
                             maxChildSize: .94,
                             snap: true,

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 
 import 'package:flutter/material.dart';
 import 'error_details.dart';
@@ -52,6 +53,8 @@ class _GalleryPageState extends State<GalleryPage> {
   final _batchMenuKey = GlobalKey();
   final _searchController = TextEditingController();
   final _scroll = ScrollController();
+  static const _gridGap = 8.0;
+  static const _gridPadding = EdgeInsets.fromLTRB(12, 12, 0, 12);
   String _search = '';
   TaskStatus? _status;
   String? _category, _error;
@@ -184,14 +187,19 @@ class _GalleryPageState extends State<GalleryPage> {
               constraints: BoxConstraints(maxHeight: constraints.maxHeight * .6),
               child: SingleChildScrollView(primary: false, child: filters),
             ),
-            Expanded(child: _results(tasks, images, (constraints.maxWidth / 330).floor().clamp(1, 5))),
+            Expanded(child: _results(tasks, images, constraints.maxWidth)),
           ]);
         })),
       ])),
     );
   }
 
-  Widget _results(List<StudioTask> tasks, List<({StudioTask task, ImageAsset asset, int index})> images, int columns) {
+  int _historyColumns(double width) => (width / 330).floor().clamp(1, 5);
+
+  int _gridColumns(double viewportWidth) =>
+      max(1, ((viewportWidth - _gridPadding.horizontal) / (220 + _gridGap)).ceil());
+
+  Widget _results(List<StudioTask> tasks, List<({StudioTask task, ImageAsset asset, int index})> images, double width) {
     if (_loading) return const Center(child: CircularProgressIndicator());
     if (tasks.isEmpty) {
       final message = _trash
@@ -209,24 +217,73 @@ class _GalleryPageState extends State<GalleryPage> {
         ]),
       ));
     }
+    final colors = Theme.of(context).colorScheme;
+    final Widget results;
+    if (!_pure) {
+      final columns = _historyColumns(width);
+      final rows = (tasks.length + columns - 1) ~/ columns;
+      Widget row(int row) => Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (var col = 0; col < columns; col++)
+            Expanded(
+              child: row * columns + col < tasks.length
+                  ? _card(tasks[row * columns + col])
+                  : const SizedBox.shrink(),
+            ),
+        ],
+      );
+      results = ListView.builder(
+        controller: _scroll,
+        padding: const EdgeInsets.fromLTRB(12, 4, 0, 12),
+        itemCount: rows,
+        itemBuilder: (_, i) => row(i),
+      );
+    } else if (images.isEmpty) {
+      results = ListView(
+        controller: _scroll,
+        children: const [
+          Padding(
+            padding: EdgeInsets.all(32),
+            child: Text('任务尚无图片，请切换任务模式查看进度'),
+          ),
+        ],
+      );
+    } else {
+      results = GridView.builder(
+        controller: _scroll,
+        padding: _gridPadding,
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: _gridColumns(width - 32),
+          crossAxisSpacing: _gridGap,
+          mainAxisSpacing: _gridGap,
+        ),
+        itemCount: images.length,
+        itemBuilder: (_, i) => _card(images[i].task, asset: images[i].asset, outputIndex: images[i].index),
+      );
+    }
     return ScrollConfiguration(
       behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
-      child: Scrollbar(controller: _scroll, thumbVisibility: true, child: RefreshIndicator(
-      onRefresh: _reload,
-      child: _pure
-        ? images.isEmpty
-          ? ListView(controller: _scroll, children: const [Padding(padding: EdgeInsets.all(32), child: Text('任务尚无图片，请切换任务模式查看进度'))])
-          : GridView.builder(controller: _scroll, padding: const EdgeInsets.all(12), gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 220, crossAxisSpacing: 8, mainAxisSpacing: 8), itemCount: images.length, itemBuilder: (_, i) => _card(images[i].task, asset: images[i].asset, outputIndex: images[i].index))
-        : ListView.builder(
-            controller: _scroll,
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-            itemCount: (tasks.length + columns - 1) ~/ columns,
-            itemBuilder: (_, row) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              for (var col = 0; col < columns; col++)
-                Expanded(child: row * columns + col < tasks.length ? _card(tasks[row * columns + col]) : const SizedBox.shrink()),
-            ]),
+      child: RawScrollbar(
+        controller: _scroll,
+        thumbVisibility: true,
+        interactive: true,
+        scrollbarOrientation: ScrollbarOrientation.right,
+        thickness: 8,
+        radius: const Radius.circular(4),
+        minThumbLength: 48,
+        crossAxisMargin: 4,
+        mainAxisMargin: 4,
+        thumbColor: colors.onSurfaceVariant.withValues(alpha: .72),
+        child: Padding(
+          // 将拖动热区放在列表外，避免列表和卡片抢走手指手势。
+          padding: const EdgeInsets.only(right: 32),
+          child: SizedBox.expand(
+            child: RefreshIndicator(onRefresh: _reload, child: results),
           ),
-    )));
+        ),
+      ),
+    );
   }
   Widget _card(StudioTask task, {ImageAsset? asset, int? outputIndex}) {
     final selected = _selected.contains(task.id);

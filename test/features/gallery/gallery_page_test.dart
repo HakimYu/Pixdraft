@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -103,10 +104,12 @@ Future<_Harness> _pump(
   required List<StudioTask> tasks,
   bool settle = true,
   Directory? root,
+  TargetPlatform? platform,
 }) async {
   final harness = _Harness();
   await tester.pumpWidget(
     MaterialApp(
+      theme: ThemeData(platform: platform),
       home: GalleryPage(
         store: _FakeStore(tasks, root),
         reuse: harness.reused.add,
@@ -463,6 +466,63 @@ void main() {
     expect(find.text('作品'), findsOneWidget);
     expect(find.text('一只猫'), findsOneWidget);
   });
+  testWidgets('桌面纯图网格用唯一的滚动条拖动，筛到短内容后消失', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1200, 760);
+    addTearDown(tester.view.reset);
+    await _pump(
+      tester,
+      platform: TargetPlatform.macOS,
+      root: root,
+      tasks: List.generate(
+        120,
+        (i) => _task(
+          'grid-$i',
+          prompt: i == 0 ? '唯一匹配' : '图片 $i',
+          outputs: [_asset('a1')],
+        ),
+      ),
+    );
+    await tester.tap(find.byTooltip('纯图模式'));
+    await tester.pumpAndSettle();
+
+    final grid = find.byType(GridView);
+    final bar = find.ancestor(of: grid, matching: find.byType(RawScrollbar));
+    expect(bar, findsOneWidget);
+    expect(
+      find.descendant(
+        of: grid,
+        matching: find.byWidgetPredicate(
+          (widget) => widget is RawScrollbar || widget is Scrollbar,
+        ),
+      ),
+      findsNothing,
+    );
+    final position = tester.widget<GridView>(grid).controller!.position;
+    final start = tester.getTopRight(bar) + const Offset(-8, 24);
+    await tester.dragFrom(
+      start,
+      const Offset(0, 220),
+      kind: ui.PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(position.viewportDimension));
+    expect(find.textContaining('已选择'), findsNothing);
+
+    await tester.enterText(find.byType(TextField), '唯一匹配');
+    await tester.pumpAndSettle();
+    expect(position.maxScrollExtent, 0);
+    expect(position.pixels, 0);
+    expect(find.byType(Image), findsOneWidget);
+    await tester.dragFrom(
+      start,
+      const Offset(0, 30),
+      kind: ui.PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(position.pixels, 0);
+  });
+
   testWidgets('纯图模式展示每个任务的全部输出', (tester) async {
     await _pump(
       tester,

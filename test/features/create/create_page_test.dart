@@ -257,6 +257,68 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('手机半展开或收起输入面板后，都能按住历史滚动条快速定位', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
+    addTearDown(tester.view.reset);
+    final provider = _provider();
+    final store = _FakeStore()
+      ..results = List.generate(
+        80,
+        (i) => StudioTask(
+          input: GenerationInput(
+            taskId: 'history-$i',
+            provider: provider,
+            prompt: '历史任务 $i',
+            params: const GenerationParams(),
+          ),
+          status: TaskStatus.done,
+          createdAt: DateTime(2026),
+        ),
+      );
+    await _pump(tester, store: store, submit: (_) async {}, expand: false);
+
+    final bar = find.byType(RawScrollbar);
+    final position = tester.widget<RawScrollbar>(bar).controller!.position;
+    final panel = find.byKey(const ValueKey('open-composer'));
+    expect(tester.getBottomRight(bar).dy, closeTo(tester.getTopLeft(panel).dy, 1));
+    expect(position.pixels, 0);
+
+    final start = tester.getTopRight(bar) + const Offset(-20, 24);
+    final touch = await tester.startGesture(start);
+    await tester.pump(const Duration(milliseconds: 600));
+    for (var i = 0; i < 5; i++) {
+      await touch.moveBy(const Offset(0, 11));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    await tester.pump();
+    expect(position.pixels, greaterThan(position.viewportDimension * 2));
+    expect(find.textContaining('已选择'), findsNothing);
+    final firstDragOffset = position.pixels;
+    await tester.pump(const Duration(seconds: 2));
+    await touch.moveBy(const Offset(0, 25));
+    await tester.pump();
+    expect(position.pixels, greaterThan(firstDragOffset));
+    await touch.up();
+    await tester.pumpAndSettle();
+
+    final halfHeight = position.viewportDimension;
+    await tester.tap(find.byTooltip('收起输入面板'));
+    await tester.pumpAndSettle();
+    expect(position.viewportDimension, greaterThan(halfHeight));
+    expect(tester.getBottomRight(bar).dy, closeTo(tester.getTopLeft(panel).dy, 1));
+
+    final beforeSwipe = position.pixels;
+    await tester.dragFrom(tester.getCenter(bar), const Offset(0, -60));
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(beforeSwipe));
+    final visibleCard = find.byType(Card).hitTestable().first;
+    await tester.longPress(visibleCard);
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 1 项'), findsOneWidget);
+  });
+
   testWidgets('半展开时输入会展开面板，键盘不遮住提示词和生成按钮', (tester) async {
     tester.view.physicalSize = const Size(320, 568);
     tester.view.devicePixelRatio = 1;
