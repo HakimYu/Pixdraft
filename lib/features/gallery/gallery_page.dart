@@ -325,6 +325,7 @@ class _GalleryPageState extends State<GalleryPage> {
       initial: output,
       heroScope: _heroScope,
       prepareReturn: _prepareReturn,
+      showActions: (anchor, output, close) => _imageActions(anchor, output, close),
     );
     if (mounted) setState(() => _returnPosition = null);
   }
@@ -388,17 +389,67 @@ class _GalleryPageState extends State<GalleryPage> {
     if (mounted) await revealPreviewThumbnail(_returnThumbnail, _resultsViewport);
   }
 
-  Widget _thumbnail(GeneratedOutput output) => GestureDetector(
-    behavior: HitTestBehavior.opaque,
-    onTap: () => _selected.isNotEmpty
-        ? _toggleTaskSelection(output.task.id)
-        : _openOutput(output),
-    child: outputHero(
-      key: _returnPosition == output.position ? _returnThumbnail : null,
-      scope: _heroScope,
-      output: output,
-      store: widget.store,
-      child: previewThumbnail(widget.store, output.asset),
+  Future<void> _imageActions(
+    BuildContext anchor,
+    GeneratedOutput output, [
+    Future<void> Function()? close,
+  ]) {
+    final task = output.task;
+    Future<void> afterPreview(FutureOr<void> Function() action) async {
+      if (close != null) await close();
+      if (mounted) await action();
+    }
+
+    final selected = _selected.contains(task.id);
+    return showGeneratedImageActions(anchor, widget.store, output, more: [
+      if (!_trash) (
+        icon: Icons.add_photo_alternate_outlined,
+        label: '作为参考图',
+        run: () => afterPreview(() => widget.reuse(reuseOutput(output))),
+      ),
+      if (!_trash) (
+        icon: Icons.draw_outlined,
+        label: '编辑这张',
+        run: () => afterPreview(() => _editGalleryOutput(output)),
+      ),
+      if (!kIsWeb) (
+        icon: Icons.tune,
+        label: '本地处理',
+        run: () => afterPreview(() => Navigator.push<void>(
+          context,
+          MaterialPageRoute(builder: (_) => PluginToolsPage(
+            store: widget.store, initialImages: [output.asset],
+          )),
+        )),
+      ),
+      (
+        icon: Icons.info_outline,
+        label: '查看任务详情',
+        run: () => afterPreview(() => _detail(task.id, assetId: output.asset.id, outputIndex: output.index)),
+      ),
+      (
+        icon: selected ? Icons.check_circle_outline : Icons.radio_button_unchecked,
+        label: selected ? '取消选择任务' : '选择任务',
+        run: () => afterPreview(() => _toggleTaskSelection(task.id)),
+      ),
+    ]);
+  }
+
+  Widget _thumbnail(GeneratedOutput output) => Builder(
+    builder: (anchor) => GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _selected.isNotEmpty
+          ? _toggleTaskSelection(output.task.id)
+          : _openOutput(output),
+      onLongPress: () => _imageActions(anchor, output),
+      onSecondaryTap: () => _imageActions(anchor, output),
+      child: outputHero(
+        key: _returnPosition == output.position ? _returnThumbnail : null,
+        scope: _heroScope,
+        output: output,
+        store: widget.store,
+        child: previewThumbnail(widget.store, output.asset),
+      ),
     ),
   );
 
@@ -423,7 +474,7 @@ class _GalleryPageState extends State<GalleryPage> {
         : Icon(active ? Icons.hourglass_top : Icons.image_outlined, color: Theme.of(context).colorScheme.outline);
     final favorite = IconButton(tooltip: task.favorite ? '取消收藏' : '收藏', onPressed: () => _act(() => widget.store.updateTask(task.id, {'favorite': task.favorite ? 0 : 1})), icon: Icon(task.favorite ? Icons.favorite : Icons.favorite_border, size: 20));
     return Card(key: ValueKey('task-${task.id}-${gridOutput?.index ?? 'card'}'), clipBehavior: Clip.antiAlias, color: selected ? Theme.of(context).colorScheme.secondaryContainer : null, child: InkWell(
-      onLongPress: toggle,
+      onLongPress: gridOutput == null ? toggle : null,
       onTap: gridOutput == null ? () { if (_selected.isNotEmpty) { toggle(); } else { _detail(task.id); } } : null,
       child: gridOutput != null ? Stack(fit: StackFit.expand, children: [image, Positioned(top: 0, right: 0, child: favorite), if (selected) const Positioned(top: 8, left: 8, child: IgnorePointer(child: Icon(Icons.check_circle)))]) : Column(children: [
         Padding(padding: const EdgeInsets.all(12), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -608,9 +659,38 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
       initial: output,
       heroScope: _heroScope,
       prepareReturn: _prepareReturn,
+      showActions: (anchor, output, close) => _imageActions(anchor, output, close),
     );
   }
 
+  Future<void> _imageActions(
+    BuildContext anchor,
+    GeneratedOutput output, [
+    Future<void> Function()? close,
+  ]) {
+    Future<void> afterPreview(FutureOr<void> Function() action) async {
+      if (close != null) await close();
+      if (mounted) await action();
+    }
+
+    return showGeneratedImageActions(anchor, widget.store, output, more: [
+      (
+        icon: Icons.add_photo_alternate_outlined,
+        label: '作为参考图',
+        run: () => afterPreview(() => _reuseOutput(output)),
+      ),
+      (
+        icon: Icons.draw_outlined,
+        label: '编辑这张',
+        run: () => afterPreview(() => _editOutput(output)),
+      ),
+      if (!kIsWeb) (
+        icon: Icons.tune,
+        label: '本地处理',
+        run: () => afterPreview(() => _openPluginToolsFor(output.asset)),
+      ),
+    ]);
+  }
   Future<void> _saveImage(ImageAsset asset) async {
     if (_saving) return;
     setState(() { _saving = true; _error = null; });
@@ -694,12 +774,14 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
           controller: _pager,
           count: outputs.length,
           onChanged: (value) => setState(() => _index = value),
-          itemBuilder: (_, i, page) {
+          itemBuilder: (anchor, i, page) {
             final item = (task: task, asset: outputs[i], index: i);
             final image = previewThumbnail(widget.store, item.asset);
             return GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () => _openOutput(item),
+              onLongPress: () => _imageActions(anchor, item),
+              onSecondaryTap: () => _imageActions(anchor, item),
               child: page == (outputs.length > 1 ? i + 1 : 0)
                   ? outputHero(scope: _heroScope, output: item, store: widget.store, child: image)
                   : image,

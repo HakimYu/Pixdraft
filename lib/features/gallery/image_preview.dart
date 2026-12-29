@@ -84,6 +84,12 @@ Future<void> openOutputPreview(
   required GeneratedOutput initial,
   required Object heroScope,
   required Future<void> Function(GeneratedOutput) prepareReturn,
+  required Future<void> Function(
+    BuildContext,
+    GeneratedOutput,
+    Future<void> Function(),
+  )
+  showActions,
 }) async {
   final index = outputs.indexWhere((item) => item.position == initial.position);
   if (index < 0) return;
@@ -99,6 +105,7 @@ Future<void> openOutputPreview(
         outputs: outputs,
         heroScope: heroScope,
         prepareReturn: prepareReturn,
+        showActions: showActions,
       ),
     ),
   );
@@ -110,6 +117,8 @@ typedef _GeneratedPreview = ({
   List<GeneratedOutput> outputs,
   Object heroScope,
   Future<void> Function(GeneratedOutput) prepareReturn,
+  Future<void> Function(BuildContext, GeneratedOutput, Future<void> Function())
+  showActions,
 });
 
 class _ImageViewer extends StatefulWidget {
@@ -133,7 +142,7 @@ class _ImageViewerState extends State<_ImageViewer> {
   );
   late int _index = widget.initialIndex;
   var _activeZoom = GlobalKey<_ZoomableImageState>();
-  bool _closing = false;
+  bool _closing = false, _showingActions = false;
   double _edgeDrag = 0;
 
   bool get _loop => widget.generated == null;
@@ -185,6 +194,17 @@ class _ImageViewerState extends State<_ImageViewer> {
     await route.completed;
   }
 
+  Future<void> _actions(int index) async {
+    if (_closing || _showingActions) return;
+    final generated = widget.generated!;
+    _showingActions = true;
+    try {
+      await generated.showActions(context, generated.outputs[index], _close);
+    } finally {
+      _showingActions = false;
+    }
+  }
+
   Widget _page(BuildContext context, int index, int page) {
     final generated = widget.generated;
     final active = index == _index;
@@ -193,7 +213,7 @@ class _ImageViewerState extends State<_ImageViewer> {
       store: widget.store,
       asset: widget.assets[index],
       onSwipe: _turn,
-      useThumbnailWhileLoading: generated != null,
+      onLongPress: generated == null ? null : () => _actions(index),
     );
     if (!active || generated == null) return image;
     return outputHero(
@@ -236,6 +256,15 @@ class _ImageViewerState extends State<_ImageViewer> {
               icon: const Icon(Icons.close),
             ),
           ),
+          if (generated)
+            Align(
+              alignment: AlignmentDirectional.topEnd,
+              child: IconButton.filledTonal(
+                tooltip: '图片操作',
+                onPressed: _closing ? null : () => _actions(_index),
+                icon: const Icon(Icons.more_horiz),
+              ),
+            ),
           if (_hasMultiple)
             Align(
               alignment: Alignment.bottomCenter,
@@ -360,12 +389,12 @@ class _ZoomableImage extends StatefulWidget {
     required this.store,
     required this.asset,
     required this.onSwipe,
-    required this.useThumbnailWhileLoading,
+    this.onLongPress,
   });
   final StudioStore store;
   final ImageAsset asset;
   final ValueChanged<bool> onSwipe;
-  final bool useThumbnailWhileLoading;
+  final VoidCallback? onLongPress;
 
   @override
   State<_ZoomableImage> createState() => _ZoomableImageState();
@@ -410,6 +439,8 @@ class _ZoomableImageState extends State<_ZoomableImage>
 
   @override
   Widget build(BuildContext context) => GestureDetector(
+    onLongPress: widget.onLongPress,
+    onSecondaryTap: widget.onLongPress,
     onDoubleTapDown: (details) => _doubleTapPosition = details.localPosition,
     onDoubleTap: () {
       _transform.value = _zoomed
@@ -450,7 +481,7 @@ class _ZoomableImageState extends State<_ZoomableImage>
         child: StudioImage(
           store: widget.store,
           asset: widget.asset,
-          useThumbnailWhileLoading: widget.useThumbnailWhileLoading,
+          useThumbnailWhileLoading: widget.onLongPress != null,
         ),
       ),
     ),

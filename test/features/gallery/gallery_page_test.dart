@@ -840,10 +840,29 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('纯图灯箱跨屏缩回当前输出所在的网格', (tester) async {
+  testWidgets('纯图和灯箱长按操作使用当前输出，跨屏缩回网格且保留多选', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 760);
     addTearDown(tester.view.reset);
+    const save = MethodChannel('image_gen/media');
+    const share = MethodChannel('dev.fluttercommunity.plus/share');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final savedPaths = <String>[];
+    final sharedPaths = <String>[];
+    messenger.setMockMethodCallHandler(save, (call) async {
+      expect(call.method, 'saveToGallery');
+      savedPaths.add(call.arguments['path'] as String);
+      return true;
+    });
+    messenger.setMockMethodCallHandler(share, (call) async {
+      expect(call.method, 'share');
+      sharedPaths.addAll((call.arguments['paths'] as List).cast<String>());
+      return '';
+    });
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(save, null);
+      messenger.setMockMethodCallHandler(share, null);
+    });
     await _decodeSamples(tester, root, ['mist', 'ember', 'tide', 'fern']);
     await _pump(tester, root: root, recordFrames: true, tasks: [
       _task('coast', prompt: '样本 · 雾海', outputs: [_asset('mist'), _asset('ember')]),
@@ -856,6 +875,19 @@ void main() {
     await tester.pumpAndSettle();
 
     final second = _thumbnail('coast', 'ember', 1);
+    await tester.longPress(second);
+    await tester.pumpAndSettle();
+    final sheet = find.byKey(const ValueKey('generated-image-actions'));
+    expect(find.descendant(of: sheet, matching: find.text('第 2 张 · 共 2 张')), findsOneWidget);
+    expect(find.text('分享图片'), findsOneWidget);
+    await _saveFrame(tester, '05-grid-thumbnail-menu');
+    await tester.tap(find.text('保存到设备'));
+    await tester.pumpAndSettle();
+    expect(savedPaths.single, endsWith('/${_asset('ember').path}'));
+    expect(find.text('图片已保存'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
     await tester.tap(second);
     await tester.pumpAndSettle();
     expect(find.text('2/24'), findsOneWidget);
@@ -863,6 +895,13 @@ void main() {
     await tester.fling(viewer, const Offset(-190, 0), 850);
     await tester.pumpAndSettle();
     expect(find.text('3/24'), findsOneWidget);
+    await tester.longPress(viewer);
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: sheet, matching: find.text('第 1 张 · 共 22 张')), findsOneWidget);
+    await _saveFrame(tester, '06-lightbox-menu');
+    await tester.tap(find.text('分享图片'));
+    await tester.pumpAndSettle();
+    expect(sharedPaths.single, endsWith('/${_asset('tide').path}'));
     for (var page = 4; page <= 24; page++) {
       await tester.tap(find.byTooltip('下一张'));
       await tester.pumpAndSettle();
@@ -883,6 +922,15 @@ void main() {
     expect(targetCard.hitTestable(), findsOneWidget);
     expect(find.byType(GridView), findsOneWidget);
 
+    await tester.longPress(_thumbnail('ridge', 'fern', 21));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: sheet, matching: find.text('选择任务')));
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 1 项'), findsOneWidget);
+    expect(find.byTooltip('批量操作'), findsOneWidget);
+    await tester.tap(_thumbnail('ridge', 'fern', 21));
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 1 项'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

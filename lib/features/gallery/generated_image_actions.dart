@@ -1,14 +1,124 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../data/studio_store.dart';
 import '../../models/models.dart';
+import '../../platform/media.dart';
 import '../editor/image_editor_page.dart';
 import 'image_preview.dart';
+
+typedef ImageAction = ({
+  IconData icon,
+  String label,
+  Future<void> Function() run,
+});
 
 Rect? shareOrigin(BuildContext? context) {
   final box = context?.findRenderObject();
   return box is RenderBox && box.attached && box.hasSize
       ? box.localToGlobal(Offset.zero) & box.size
       : null;
+}
+
+Future<void> showGeneratedImageActions(
+  BuildContext context,
+  StudioStore store,
+  GeneratedOutput output, {
+  List<ImageAction> more = const [],
+}) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final actions = <ImageAction>[
+    (
+      icon: Icons.ios_share,
+      label: '分享图片',
+      run: () async {
+        await shareImages(store, [
+          output.asset,
+        ], shareOrigin: shareOrigin(context));
+      },
+    ),
+    (
+      icon: Icons.download_outlined,
+      label: '保存到设备',
+      run: () async {
+        final saved = await saveImageToDevice(store, output.asset);
+        if (saved && messenger.mounted) {
+          messenger.showSnackBar(
+            SnackBar(content: Text(kIsWeb ? '已发起浏览器下载' : '图片已保存')),
+          );
+        }
+      },
+    ),
+    ...more,
+  ];
+
+  final action = await showModalBottomSheet<ImageAction>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    constraints: BoxConstraints(
+      maxHeight: MediaQuery.sizeOf(context).height * .8,
+    ),
+    builder: (sheetContext) {
+      final prompt = output.task.input.prompt;
+      return SafeArea(
+        top: false,
+        child: ListView(
+          key: const ValueKey('generated-image-actions'),
+          shrinkWrap: true,
+          padding: const EdgeInsets.only(bottom: 12),
+          children: [
+            ListTile(
+              leading: SizedBox.square(
+                dimension: 44,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: previewThumbnail(store, output.asset),
+                ),
+              ),
+              title: Text(
+                prompt.isEmpty ? '图片操作' : prompt,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(
+                '第 ${output.index + 1} 张 · 共 ${output.task.outputs.length} 张',
+              ),
+            ),
+            const Divider(),
+            for (final action in actions)
+              ListTile(
+                leading: Icon(action.icon),
+                title: Text(action.label),
+                onTap: () => Navigator.pop(sheetContext, action),
+              ),
+          ],
+        ),
+      );
+    },
+  );
+  if (action == null || !context.mounted) return;
+  try {
+    await action.run();
+  } on UnsupportedError {
+    if (messenger.mounted) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text(fileShareAlternative)),
+      );
+    }
+  } on PlatformException catch (error) {
+    if (messenger.mounted) {
+      messenger.showSnackBar(
+        SnackBar(content: Text(error.message ?? '操作失败，请重试')),
+      );
+    }
+  } catch (_) {
+    if (messenger.mounted) {
+      messenger.showSnackBar(const SnackBar(content: Text('操作失败，请重试')));
+    }
+  }
 }
 
 GenerationInput reuseOutput(GeneratedOutput output, {ImageEditResult? edit}) {
