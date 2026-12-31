@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show compute, kIsWeb;
 
 import '../models/models.dart';
 import 'async_image_models.dart';
@@ -269,6 +269,16 @@ class OpenAiClient implements GenerationClient {
     }
   }
 
+  static String _encodeUrl((Uint8List, String) input) =>
+      imageDataUrl(input.$1, input.$2);
+
+  Future<String> _dataUrl(Uint8List bytes, String mime) async {
+    if (bytes.length < inlineImageThresholdBytes) {
+      return imageDataUrl(bytes, mime);
+    }
+    return compute(_encodeUrl, (bytes, mime));
+  }
+
   Future<void> _runAsync(_Run run, GenerationInput input, String apiKey,
       ResolvedParams params, _Assets assets, AsyncImageRules rules) async {
     final invalid = input.provider.validate();
@@ -299,7 +309,7 @@ class OpenAiClient implements GenerationClient {
     }
     final references = [
       for (final asset in assets.references)
-        wave ? imageDataUrl(asset.bytes, asset.mime) : await upload(asset),
+        wave ? await _dataUrl(asset.bytes, asset.mime) : await upload(asset),
     ];
     final mask = assets.mask == null ? null : await upload(assets.mask!);
     final payload = <String, dynamic>{
@@ -647,14 +657,14 @@ class OpenAiClient implements GenerationClient {
         edit: edit,
         imageUrls: [
           for (final asset in assets.references)
-            imageDataUrl(asset.bytes, asset.mime),
+            await _dataUrl(asset.bytes, asset.mime),
         ],
         maskUrl: assets.mask == null
             ? null
-            : imageDataUrl(assets.mask!.bytes, assets.mask!.mime),
+            : await _dataUrl(assets.mask!.bytes, assets.mask!.mime),
         markupUrl: assets.markup == null
             ? null
-            : imageDataUrl(assets.markup!.bytes, assets.markup!.mime),
+            : await _dataUrl(assets.markup!.bytes, assets.markup!.mime),
       );
     }
 
@@ -666,15 +676,7 @@ class OpenAiClient implements GenerationClient {
       json: plan.body == _Body.json,
       plan: plan,
     );
-    final collector = ImageCollector(fallbackMime: params.mime, seen: run.seen);
-    final contentType = _contentType(response);
-    if (stream || contentType.contains('text/event-stream')) {
-      await _consumeImages(run, response, params, collector);
-    } else {
-      final text = await _readText(run, response);
-      _emitJsonImages(run, collector, text);
-      run.appliedMetadata = collector.appliedMetadata;
-    }
+    await _consumeImages(run, response, params, count, stream);
     run
       ..lastPlan = plan
       ..lastCount = count;
@@ -821,7 +823,7 @@ class OpenAiClient implements GenerationClient {
       } else {
         images.add({
           'type': 'input_image',
-          'image_url': imageDataUrl(
+          'image_url': await _dataUrl(
             asset.inlineBytes ?? asset.bytes,
             asset.inlineMime ?? asset.mime,
           ),
@@ -837,7 +839,7 @@ class OpenAiClient implements GenerationClient {
         mask = {'file_id': run.maskFileId};
       } else {
         mask = {
-          'image_url': imageDataUrl(assets.mask!.bytes, assets.mask!.mime),
+          'image_url': await _dataUrl(assets.mask!.bytes, assets.mask!.mime),
         };
       }
     }
@@ -865,15 +867,7 @@ class OpenAiClient implements GenerationClient {
       json: true,
       plan: plan,
     );
-    final collector = ImageCollector(fallbackMime: params.mime, seen: run.seen);
-    final contentType = _contentType(response);
-    if (stream || contentType.contains('text/event-stream')) {
-      await _consumeResponses(run, response, params, collector);
-    } else {
-      final text = await _readText(run, response);
-      _emitJsonImages(run, collector, text);
-      run.appliedMetadata = collector.appliedMetadata;
-    }
+    await _consumeImages(run, response, params, count, stream);
     run
       ..lastPlan = plan
       ..lastCount = count;
@@ -1010,6 +1004,7 @@ class OpenAiClient implements GenerationClient {
       if (builder.length > 64 * 1024 * 1024) {
         throw const FormatException('服务响应过大');
       }
+      return false;
     });
     return utf8.decode(builder.takeBytes(), allowMalformed: true);
   }
@@ -1017,13 +1012,15 @@ class OpenAiClient implements GenerationClient {
   Future<void> _readChunks(
     _Run run,
     ResponseBody body,
-    void Function(List<int> chunk) onChunk,
+    FutureOr<bool> Function(Uint8List chunk) onChunk,
   ) async {
+    var eof = false;
     try {
       await for (final chunk in body.stream) {
         if (run.userCancelled) throw const _Canceled();
-        onChunk(chunk);
+        if (await onChunk(chunk)) return;
       }
+      eof = true;
     } on _Canceled {
       rethrow;
     } on ApiFailure {
@@ -1039,6 +1036,13 @@ class OpenAiClient implements GenerationClient {
       if (run.userCancelled) throw const _Canceled();
       if (run.timedOut) throw _timeoutFailure(run.timeoutSeconds);
       throw const FormatException('读取响应失败，已停止且不会自动重发');
+    } finally {
+      // Dio 5 的响应包装流取消订阅并不会取消底层读取。提前退出时
+      // 只结束当前请求，拆单的后续请求仍受原总超时和用户取消控制。
+      if (!eof && !run.token.isCancelled) {
+        run.token.cancel();
+        run.token = CancelToken();
+      }
     }
   }
 
@@ -1046,125 +1050,123 @@ class OpenAiClient implements GenerationClient {
     _Run run,
     ResponseBody body,
     ResolvedParams params,
-    ImageCollector collector,
+    int count,
+    bool stream,
   ) async {
-    var sawEvents = false;
+    var collector = ImageCollector(fallbackMime: params.mime, seen: run.seen);
     var sawPayload = false;
     var eventCount = 0;
-    final parser = SseParser((event) {
-      sawEvents = true;
-      eventCount++;
-      if (_isPartialEvent(event)) {
-        final preview = _previewFrom(event, params.mime);
-        if (preview?.bytes != null) {
-          run.add(
-            GenerationEvent(
-              'preview',
-              bytes: preview!.bytes,
-              mime: preview.mime,
-            ),
-          );
-        }
+    final before = run.imageCount;
+
+    Future<bool> consume(SseEvent event, {bool jsonOnly = false}) async {
+      if (!jsonOnly && event.data.trim() == '[DONE]') return true;
+      final input = (event, collector);
+      // 仅传不可变文本与收集器，避免把网络客户端、订阅或密钥传入 isolate。
+      final frame = event.data.length >= inlineImageThresholdBytes
+          ? await compute(_decodeFrame, input)
+          : _decodeFrame(input);
+      if (run.userCancelled) throw const _Canceled();
+      if (run.timedOut) throw _timeoutFailure(run.timeoutSeconds);
+      if (frame == null) {
+        if (jsonOnly) throw const FormatException('接口返回了无法解析的响应');
+        return false;
       }
-      final json = event.json;
-      if (json == null) return false;
-      final failure = _eventFailure(json);
-      if (failure != null) throw ApiFailure(failure);
-      final batch = collector.collect(json);
-      sawPayload = sawPayload || batch.hadPayload;
-      for (final image in batch.images) {
+      collector = frame.collector;
+      run.seen = collector.seen;
+      if (frame.preview case final preview?) {
+        run.add(GenerationEvent('preview', bytes: preview.bytes, mime: preview.mime));
+      }
+      sawPayload = sawPayload || frame.batch.hadPayload;
+      for (final image in frame.batch.images) {
         _emitImage(run, image);
       }
-      return _isCompletedImages(json);
-    });
-
-    try {
-      await _readChunks(run, body, parser.add);
-    } on ApiFailure {
-      run.diagnostics?.note('流式响应返回错误事件（已收到 $eventCount 个事件）');
-      rethrow;
-    } on FormatException {
-      run.diagnostics?.note('流式响应读取中断（已收到 $eventCount 个事件），未自动重发');
-      rethrow;
+      if (run.protocol == ApiProtocol.responses) {
+        return frame.type == 'response.completed';
+      }
+      // Images 的 completed 可能只对应一张；拆单时按本次请求数判断。
+      return frame.type.endsWith('.completed') &&
+          frame.batch.hadPayload &&
+          (count == 1 || run.imageCount - before >= count);
     }
-    if (!parser.stopped) parser.close();
-    if (run.userCancelled) throw const _Canceled();
 
-    if (!sawEvents) {
-      _emitJsonImages(run, collector, parser.text);
-    } else if (!sawPayload) {
+    final isStream = stream || _contentType(body).contains('text/event-stream');
+    if (isStream) {
+      final events = <SseEvent>[];
+      final parser = SseParser((event) {
+        events.add(event);
+        return event.data.trim() == '[DONE]';
+      });
+      Future<bool> dispatch() async {
+        for (final event in events) {
+          eventCount++;
+          if (await consume(event)) return true;
+        }
+        events.clear();
+        return false;
+      }
+
+      var completed = false;
+      try {
+        await _readChunks(run, body, (chunk) async {
+          parser.add(chunk);
+          if (events.isEmpty) return false;
+          completed = await dispatch();
+          return completed;
+        });
+        if (!completed) {
+          parser.close();
+          await dispatch();
+        }
+      } on ApiFailure {
+        run.diagnostics?.note('流式响应返回错误事件（已收到 $eventCount 个事件）');
+        rethrow;
+      } on FormatException {
+        run.diagnostics?.note('流式响应读取中断（已收到 $eventCount 个事件），未自动重发');
+        rethrow;
+      }
+      if (eventCount == 0) {
+        await consume(SseEvent('message', parser.text), jsonOnly: true);
+      }
+    } else {
+      await consume(SseEvent('message', await _readText(run, body)), jsonOnly: true);
+    }
+    if (!sawPayload) {
+      if (eventCount == 0) throw const FormatException('接口未返回可用图片数据');
       run.diagnostics?.note('流式响应结束但未收到完整图片（共 $eventCount 个事件）');
       throw const FormatException('流式接口已返回事件，但未收到完整结果。可切换为 JSON 模式后重试。');
     }
     run.appliedMetadata = collector.appliedMetadata;
   }
 
-  Future<void> _consumeResponses(
-    _Run run,
-    ResponseBody body,
-    ResolvedParams params,
-    ImageCollector collector,
-  ) async {
-    var sawEvents = false;
-    var sawPayload = false;
-    var eventCount = 0;
-    final parser = SseParser((event) {
-      sawEvents = true;
-      eventCount++;
-      if (_isPartialEvent(event)) {
-        final preview = _previewFrom(event, params.mime);
-        if (preview?.bytes != null) {
-          run.add(
-            GenerationEvent(
-              'preview',
-              bytes: preview!.bytes,
-              mime: preview.mime,
-            ),
-          );
-        }
-      }
-      final json = event.json;
-      if (json == null) return false;
-      final failure = _eventFailure(json);
-      if (failure != null) throw ApiFailure(failure);
-      final batch = collector.collect(json);
-      sawPayload = sawPayload || batch.hadPayload;
-      for (final image in batch.images) {
-        _emitImage(run, image);
-      }
-      return json['type'] == 'response.completed';
-    });
-
-    try {
-      await _readChunks(run, body, parser.add);
-    } on ApiFailure {
-      run.diagnostics?.note('流式响应返回错误事件（已收到 $eventCount 个事件）');
-      rethrow;
-    } on FormatException {
-      run.diagnostics?.note('流式响应读取中断（已收到 $eventCount 个事件），未自动重发');
-      rethrow;
-    }
-    if (!parser.stopped) parser.close();
-    if (run.userCancelled) throw const _Canceled();
-
-    if (!sawEvents) {
-      _emitJsonImages(run, collector, parser.text);
-    } else if (!sawPayload) {
-      run.diagnostics?.note('流式响应结束但未收到完整图片（共 $eventCount 个事件）');
-      throw const FormatException('流式接口已返回事件，但未收到完整结果。可切换为 JSON 模式后重试。');
-    }
-    run.appliedMetadata = collector.appliedMetadata;
-  }
-
-  void _emitJsonImages(_Run run, ImageCollector collector, String text) {
-    final decoded = _decodeJsonObject(text);
-    final failure = _eventFailure(decoded);
+  static _ImageFrame? _decodeFrame((SseEvent, ImageCollector) input) {
+    final (event, collector) = input;
+    final map = event.json;
+    if (map == null) return null;
+    final type = _nonEmpty(map['type']) ?? event.event;
+    final failure = _eventFailure(map, type);
     if (failure != null) throw ApiFailure(failure);
-    final batch = collector.collect(decoded);
-    for (final image in batch.images) {
-      _emitImage(run, image);
+    ImagePayload? preview;
+    final partial = type.contains('partial_image') ||
+        event.event.contains('partial_image') ||
+        (type == 'message' && _nonEmpty(map['partial_image_b64']) != null);
+    if (partial) {
+      final b64 = _nonEmpty(map['partial_image_b64']) ??
+          _nonEmpty(map['b64_json']) ?? _nonEmpty(map['result']);
+      if (b64 != null) {
+        final format = _nonEmpty(map['output_format']);
+        preview = ImagePayload(
+          signature: 'preview:${map['partial_image_index'] ?? ''}',
+          bytes: ImageCollector.decodeBase64(b64),
+          mime: format == null ? collector.fallbackMime : mimeForFormat(format),
+        );
+      }
     }
-    if (!batch.hadPayload) throw const FormatException('接口未返回可用图片数据');
+    return (
+      collector: collector,
+      type: type,
+      preview: preview,
+      batch: partial ? const ImageBatch([], hadPayload: false) : collector.collect(map),
+    );
   }
 
   void _emitImage(_Run run, ImagePayload image) {
@@ -1190,61 +1192,12 @@ class OpenAiClient implements GenerationClient {
     }
   }
 
-  bool _isPartialEvent(SseEvent event) =>
-      event.event.contains('partial_image') ||
-      event.data.contains('partial_image');
-
-  ImagePayload? _previewFrom(SseEvent event, String fallbackMime) {
-    final map = event.json;
-    if (map == null) return null;
-    final type = map['type'];
-    final isPartial =
-        _isPartialEvent(event) ||
-        (type is String && type.contains('partial_image'));
-    if (!isPartial) return null;
-    final b64 =
-        _nonEmpty(map['partial_image_b64']) ??
-        _nonEmpty(map['b64_json']) ??
-        _nonEmpty(map['result']);
-    if (b64 == null) return null;
-    final outputFormat = map['output_format'];
-    final mime = outputFormat is String && outputFormat.isNotEmpty
-        ? mimeForFormat(outputFormat)
-        : fallbackMime;
-    return ImagePayload(
-      signature: 'preview:${map['partial_image_index'] ?? ''}',
-      bytes: _decodeImageBase64(b64),
-      mime: mime,
-    );
-  }
-
-  bool _isCompletedImages(Map<String, dynamic> payload) {
-    final type = payload['type'];
-    if (type is! String || type.isEmpty || type.contains('partial_image')) {
-      return false;
-    }
-    if (!_hasDirectImagePayload(payload)) return false;
-    return type.endsWith('.completed');
-  }
-
-  bool _hasDirectImagePayload(Map<dynamic, dynamic> payload) {
-    for (final key in const ['b64_json', 'result', 'url', 'image_url']) {
-      final value = payload[key];
-      if (value is String && value.isNotEmpty) return true;
-    }
-    return false;
-  }
-
-  String? _eventFailure(Map<String, dynamic> payload) {
-    final type = payload['type'];
+  static String? _eventFailure(Map<String, dynamic> payload, String type) {
     final response = payload['response'];
     final status = response is Map ? response['status'] : null;
     final error = payload['error'];
     final failed =
-        (type is String &&
-            (type == 'error' ||
-                type == 'failed' ||
-                type.endsWith('.failed'))) ||
+        type == 'error' || type == 'failed' || type.endsWith('.failed') ||
         status == 'failed' ||
         error != null;
     if (!failed) return null;
@@ -1266,20 +1219,8 @@ class OpenAiClient implements GenerationClient {
       ? 'Web 请求拒绝服务端重定向，请使用最终地址后重试'
       : describeApiError(text, status: status);
 
-  String? _nonEmpty(Object? value) =>
+  static String? _nonEmpty(Object? value) =>
       value is String && value.isNotEmpty ? value : null;
-
-  Uint8List _decodeImageBase64(String value) {
-    final compact = value.replaceAll(RegExp(r'\s'), '');
-    late Uint8List bytes;
-    try {
-      bytes = base64Decode(compact);
-    } on FormatException {
-      throw const FormatException('图片 base64 数据格式无效');
-    }
-    if (bytes.isEmpty) throw const FormatException('图片内容为空');
-    return bytes;
-  }
 
   Map<String, dynamic> _metadata(_Run run, {bool partial = false}) {
     final params = run.params;
@@ -1392,18 +1333,25 @@ class RemoteSubmission extends GenerationEvent {
   final ApiProtocol protocol;
 }
 
+typedef _ImageFrame = ({
+  ImageCollector collector,
+  String type,
+  ImagePayload? preview,
+  ImageBatch batch,
+});
+
 class _Run {
   _Run(this.taskId);
 
   final String taskId;
-  final CancelToken token = CancelToken();
+  CancelToken token = CancelToken();
   late StreamController<GenerationEvent> controller;
   Timer? timer;
   bool userCancelled = false;
   bool timedOut = false;
   bool finished = false;
   int imageCount = 0;
-  final Set<String> seen = {};
+  Set<String> seen = {};
   final List<String> uploadedFileIds = [];
   final List<String> remoteTaskIds = [];
   List<String> referenceFileIds = const [];

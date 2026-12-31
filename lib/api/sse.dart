@@ -29,7 +29,7 @@ class SseParser {
 
   final StringBuffer _text = StringBuffer();
   final List<String> _dataLines = [];
-  String _pending = '';
+  final _pending = StringBuffer();
   String? _eventName;
   bool _stopped = false;
   bool _sawEvent = false;
@@ -51,9 +51,7 @@ class SseParser {
     _sink.close();
     if (_stopped) return;
     if (_pending.isNotEmpty) {
-      final line = _pending.endsWith('\r') ? _pending.substring(0, _pending.length - 1) : _pending;
-      _pending = '';
-      _line(line);
+      _finishLine();
     }
     _dispatch();
   }
@@ -64,25 +62,32 @@ class SseParser {
     while (start < chunk.length) {
       final newline = chunk.indexOf('\n', start);
       final end = newline < 0 ? chunk.length : newline + 1;
-      final fragment = chunk.substring(start, end);
-      if (!_sawEvent) {
-        if (_text.length + fragment.length > maxBufferChars) throw const FormatException('服务响应过大');
-        _text.write(fragment);
+      final length = end - start;
+      if (_pending.length + length + _dataChars > maxBufferChars) {
+        throw const FormatException('流式事件过大');
       }
-      if (_pending.length + fragment.length + _dataChars > maxBufferChars) throw const FormatException('流式事件过大');
-      _pending += fragment;
+      // 大图通常是一整行 Base64；分片只追加，换行时才合并一次。
+      final fragment = chunk.substring(start, newline < 0 ? end : newline);
+      if (!_sawEvent) {
+        if (_text.length + length > maxBufferChars) {
+          throw const FormatException('服务响应过大');
+        }
+        _text.write(fragment);
+        if (newline >= 0) _text.write('\n');
+      }
+      _pending.write(fragment);
       if (newline >= 0) {
-        var line = _pending.substring(0, _pending.length - 1);
-        _pending = '';
-        if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
-        _line(line);
+        _finishLine();
         if (_stopped) return;
       }
       start = end;
     }
   }
 
-  void _line(String line) {
+  void _finishLine() {
+    var line = _pending.toString();
+    _pending.clear();
+    if (line.endsWith('\r')) line = line.substring(0, line.length - 1);
     if (line.isEmpty) {
       _dispatch();
       return;

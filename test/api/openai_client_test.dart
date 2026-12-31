@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image_gen/api/api_failure.dart';
 import 'package:image_gen/models/models.dart';
@@ -222,6 +223,144 @@ void main() {
     expect(metadata['transport'], 'stream');
     expect(metadata['delivered'], 1);
     expect(metadata['applied'], containsPair('revisedPrompt', '一只猫'));
+  });
+
+  for (final protocol in [ApiProtocol.images, ApiProtocol.responses]) {
+    test('${protocol.name} 收齐终图即释放不关流的连接，不等 EOF', () async {
+      final listening = Completer<void>();
+      final released = Completer<void>();
+      final source = StreamController<Uint8List>(
+        onListen: listening.complete,
+        onCancel: released.complete,
+      );
+      addTearDown(source.close);
+      final adapter = FakeAdapter((_, _) async => streamBody(source.stream));
+      final client = clientFor(adapter);
+      final input = testInput(
+        provider: testProvider(protocol: protocol, transport: TransportMode.stream),
+        prompt: '猫',
+        params: const GenerationParams(count: 2),
+      );
+      final clock = Stopwatch()..start();
+      final first = Completer<void>();
+      final pending = drain(client.generate(input, 'key').map((event) {
+        if (event.kind == 'image' && !first.isCompleted) first.complete();
+        return event;
+      }));
+      await listening.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final images = protocol == ApiProtocol.images;
+      source.add(utf8.encode(images
+          ? 'data: {"type":"image_generation.completed","id":"one","b64_json":"AQ=="}\n\n'
+          : 'data: {"type":"response.output_item.done","item":{"id":"one","result":"AQ=="}}\n\n'));
+      await first.future.timeout(const Duration(seconds: 2));
+      final firstMs = clock.elapsedMilliseconds;
+      expect(released.isCompleted, isFalse);
+      final terminal = utf8.encode(images
+          ? 'event: image_generation.completed\ndata: {"id":"two","b64_json":"Ag=="}\n\n'
+          : 'data: {"type":"response.completed","response":{"output":[{"id":"one","result":"AQ=="},{"id":"two","result":"Ag=="}]}}\n\n');
+      clock.reset();
+      source.add(terminal);
+      final result = await pending.timeout(const Duration(seconds: 2));
+      await released.future.timeout(const Duration(seconds: 2));
+      debugPrint('${protocol.name} 模拟首图 ${firstMs}ms，终帧至释放 ${clock.elapsedMicroseconds}μs');
+      expect(source.isClosed, isFalse);
+      expect(source.hasListener, isFalse);
+      expect(result.error, isNull);
+      expect(result.ofKind('image').map((image) => image.bytes!.single), [1, 2]);
+      expect(result.ofKind('done'), hasLength(1));
+      expect(adapter.requests, hasLength(1));
+    });
+  }
+
+  test('Images 拆单按本次张数结束，不会取消后一单', () async {
+    final sources = <StreamController<Uint8List>>[];
+    var calls = 0;
+    final adapter = FakeAdapter((_, _) async {
+      if (++calls == 1) return errorBody(400, 'unsupported parameter: n');
+      final source = StreamController<Uint8List>();
+      sources.add(source);
+      addTearDown(source.close);
+      source.add(utf8.encode(
+        'data: {"type":"image_generation.completed","b64_json":"${b64([calls])}"}\n\n',
+      ));
+      return streamBody(source.stream);
+    });
+    final result = await drain(clientFor(adapter).generate(
+      testInput(
+        provider: testProvider(transport: TransportMode.stream),
+        params: const GenerationParams(count: 2),
+        prompt: '两只猫',
+      ),
+      'key',
+    )).timeout(const Duration(seconds: 2));
+    expect(result.error, isNull);
+    expect(result.ofKind('image').map((image) => image.bytes!.single), [2, 3]);
+    expect(sources.every((source) => !source.hasListener), isTrue);
+    expect(calls, 3);
+  });
+
+  test('大帧跨片解析保留去重、顺序和参数；[DONE] 结束连接', () async {
+    final source = StreamController<Uint8List>();
+    addTearDown(source.close);
+    final adapter = FakeAdapter((_, _) async => streamBody(source.stream));
+    final encoded = b64(Uint8List(800 * 1024)..last = 123);
+    final bytes = utf8.encode(
+      'data: {"type":"image_generation.partial_image","partial_image_b64":"$encoded"}\n\n'
+      'data: {"id":"one","result":"$encoded","revised_prompt":"小猫"}\n\n'
+      'data: {"id":"one","result":"AQ=="}\n\n'
+      'data: [DONE]\n\n',
+    );
+    for (var i = 0; i < bytes.length; i += 4096) {
+      source.add(Uint8List.sublistView(bytes, i, (i + 4096).clamp(0, bytes.length)));
+    }
+    final result = await drain(clientFor(adapter).generate(
+      testInput(provider: testProvider(transport: TransportMode.stream), prompt: '猫'),
+      'key',
+    )).timeout(const Duration(seconds: 5));
+    expect(result.error, isNull);
+    expect(result.ofKind('preview').single.bytes!.last, 123);
+    expect(result.ofKind('image').single.bytes!.last, 123);
+    expect(result.ofKind('metadata').single.metadata['applied'], containsPair('revisedPrompt', '小猫'));
+    expect(source.hasListener, isFalse);
+    expect(adapter.requests, hasLength(1));
+  });
+
+  test('SSE 错误事件立即释放底层连接，保留已发图片且不重发', () async {
+    final source = StreamController<Uint8List>();
+    addTearDown(source.close);
+    final adapter = FakeAdapter((_, _) async => streamBody(source.stream));
+    source.add(utf8.encode(
+      'data: {"type":"image_generation.completed","b64_json":"AQ=="}\n\n'
+      'event: error\ndata: {"message":"上游失败"}\n\n',
+    ));
+    final result = await drain(clientFor(adapter).generate(
+      testInput(
+        provider: testProvider(transport: TransportMode.stream),
+        params: const GenerationParams(count: 2),
+        prompt: '猫',
+      ),
+      'key',
+    )).timeout(const Duration(seconds: 2));
+    expect(result.error, isA<ApiFailure>());
+    expect(result.error.toString(), contains('上游失败'));
+    expect(result.ofKind('image'), hasLength(1));
+    expect(result.ofKind('done'), isEmpty);
+    expect(source.hasListener, isFalse);
+    expect(adapter.requests, hasLength(1));
+  });
+
+  test('流式请求收到普通 JSON 时仍按 JSON 提取终图', () async {
+    final adapter = FakeAdapter((_, _) async => jsonBody({
+      'data': [{'b64_json': 'AQ=='}],
+    }));
+    final result = await drain(clientFor(adapter).generate(
+      testInput(provider: testProvider(transport: TransportMode.stream), prompt: '猫'),
+      'key',
+    ));
+    expect(result.error, isNull);
+    expect(result.ofKind('image').single.bytes, [1]);
+    expect(adapter.requests, hasLength(1));
   });
 
   test('Responses 413：自动改用 file_id，并在结束前清理文件', () async {

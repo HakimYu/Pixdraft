@@ -117,7 +117,7 @@ class ImageCollector {
       }
       return ImagePayload(
         signature: signature,
-        bytes: _decodeBase64(b64),
+        bytes: decodeBase64(b64),
         mime: _mimeFor(record['output_format']) ?? fallbackMime,
       );
     }
@@ -169,7 +169,7 @@ class ImageCollector {
 
   String? _nonEmpty(Object? value) => value is String && value.isNotEmpty ? value : null;
 
-  Uint8List _decodeBase64(String value) {
+  static Uint8List decodeBase64(String value) {
     final compact = value.replaceAll(RegExp(r'\s'), '');
     late Uint8List bytes;
     try {
@@ -190,7 +190,7 @@ class ImageCollector {
     final declared = parts.isNotEmpty && parts.first.isNotEmpty ? parts.first.toLowerCase() : fallbackMime;
     final mime = declared.startsWith('image/') ? declared : fallbackMime;
     final isBase64 = parts.any((part) => part.trim().toLowerCase() == 'base64');
-    if (isBase64) return (bytes: _decodeBase64(body), mime: mime);
+    if (isBase64) return (bytes: decodeBase64(body), mime: mime);
     final bytes = Uint8List.fromList(utf8.encode(Uri.decodeComponent(body)));
     if (bytes.isEmpty) throw const FormatException('图片内容为空');
     return (bytes: bytes, mime: mime);
