@@ -303,6 +303,8 @@ void main() {
     expect(failure!.stage, 'postprocess');
     expect(failure.sourceAssetId, isNotNull);
 
+    final changed = <String?>[];
+    runner.addListener(() => changed.add(runner.lastChangedTaskId));
     await store.retryTask('t');
     await runner.drain();
 
@@ -316,6 +318,7 @@ void main() {
         .toList();
     expect(derived, hasLength(1));
     expect(derived.single.input.parentTaskId, 't');
+    expect(changed, contains(derived.single.id));
   });
 
   test('派生资产登记可复用且不冒充供应商', () async {

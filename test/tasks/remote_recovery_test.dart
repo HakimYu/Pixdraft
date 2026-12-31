@@ -14,6 +14,21 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../api/support.dart';
 import 'task_runner_test.dart' show KeyStore;
 
+class _DelayedQueue extends KeyStore {
+  _DelayedQueue(super.db, super.root);
+
+  final read = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<List<StudioTask>> queuedTasks() async {
+    final snapshot = await super.queuedTasks();
+    read.complete();
+    await release.future;
+    return snapshot;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -90,6 +105,28 @@ void main() {
         ? ['/api/v3/predictions/first/result', '/api/v3/predictions/second/result']
         : ['/v1/tasks/first', '/v1/tasks/second']);
       expect(adapter.requests.where((r) => r.method == 'POST'), isEmpty);
+    });
+
+    test('${protocol.name} 过期排队快照认领远端恢复时仍然只 GET', () async {
+      final delayed = _DelayedQueue(store.db, store.root);
+      store = delayed;
+      await store.enqueue(GenerationInput(taskId: 'stale', provider: provider,
+          prompt: '猫', params: const GenerationParams()));
+      final adapter = FakeAdapter((_, _) async => response('completed'));
+      final draining = runner(adapter).drain();
+      await delayed.read.future;
+      await store.startAttempt('stale');
+      await store.db.update('attempts', {
+        'metadata': jsonEncode({'remote_checkpoints': {'0': 'known'}}),
+      });
+      await store.recoverInterrupted();
+      delayed.release.complete();
+      await draining;
+      expect(adapter.requests.map((r) => r.method), ['GET']);
+      final task = (await store.task('stale'))!;
+      expect(task.attempt, 1);
+      expect(task.status, TaskStatus.done);
+      expect(task.outputs, hasLength(1));
     });
 
     test('${protocol.name} POST 返回 ID 后在轮询完成前持久化位置', () async {

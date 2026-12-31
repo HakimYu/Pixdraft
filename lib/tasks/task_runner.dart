@@ -42,11 +42,42 @@ class TaskRunner extends ChangeNotifier {
   final PluginRegistry? plugins;
   final Dio downloader;
   final Map<String, Uint8List> previews = {};
+  ValueChanged<String>? onPreviewChanged;
+  final _previewTimers = <String, Timer>{};
+  final _dirtyPreviews = <String>{};
   final Set<String> _cancelled = {};
   final Map<String, CancelToken> _downloads = {};
   final Map<String, Future<void>> _active = {};
+  final _pending = <String, StudioTask>{};
   Set<String> get activeTaskIds => Set.unmodifiable(_active.keys);
   final startedAttempts = <(String, int)>{};
+
+  String? _lastChangedTaskId;
+  String? get lastChangedTaskId => _lastChangedTaskId;
+
+  void _notifyTask(String id) {
+    _lastChangedTaskId = id;
+    notifyListeners();
+  }
+
+  // 首帧立即显示，随后每个任务每 80 ms 至多发送一帧，只保留最新内容。
+  void _publishPreview(String id) {
+    if (_previewTimers.containsKey(id)) {
+      _dirtyPreviews.add(id);
+      return;
+    }
+    _previewTimers[id] = Timer(const Duration(milliseconds: 80), () {
+      _previewTimers.remove(id);
+      if (_dirtyPreviews.remove(id)) _publishPreview(id);
+    });
+    onPreviewChanged?.call(id);
+  }
+
+  void _clearPreview(String id) {
+    _previewTimers.remove(id)?.cancel();
+    _dirtyPreviews.remove(id);
+    if (previews.remove(id) != null) onPreviewChanged?.call(id);
+  }
 
   Future<String> submit(GenerationInput input) async {
     if (input.prompt.trim().isEmpty && input.references.isEmpty)
@@ -86,23 +117,45 @@ class TaskRunner extends ChangeNotifier {
       recoveryClient.cancel(id);
       _downloads[id]?.cancel();
     }
-    previews.remove(id);
-    notifyListeners();
+    _clearPreview(id);
+    _notifyTask(id);
   }
 
-  Future<void> drain() async {
+  /// 接管队列后即可确认，不等待网络、下载或插件处理。
+  Future<void> drain({VoidCallback? onScheduled}) async {
     final queued = (await store.queuedTasks()).reversed;
     for (final task in queued) {
-      if (_active.containsKey(task.id)) continue;
-      _active[task.id] = _run(task).whenComplete(() {
-        _active.remove(task.id);
-        previews.remove(task.id);
-        _downloads.remove(task.id);
-        _cancelled.remove(task.id);
-        notifyListeners();
-      });
+      if (_active.containsKey(task.id)) {
+        // 可能是旧轮尚未退出时提交的重试。合并重复唤醒，最终由
+        // startAttempt 的 queued 条件决定能否认领，不能直接重发。
+        _pending[task.id] = task;
+      } else {
+        _active[task.id] = _runQueued(task);
+      }
     }
+    onScheduled?.call();
     await Future.wait(_active.values.toList());
+  }
+
+  Future<void> _runQueued(StudioTask first) async {
+    final id = first.id;
+    StudioTask? next = first;
+    try {
+      while (next != null) {
+        try {
+          await _run(next);
+        } finally {
+          _clearPreview(id);
+          _downloads.remove(id);
+          _cancelled.remove(id);
+        }
+        next = _pending.remove(id);
+      }
+    } finally {
+      _pending.remove(id);
+      _active.remove(id);
+      _notifyTask(id);
+    }
   }
 
   Future<void> _run(StudioTask task) async {
@@ -118,15 +171,22 @@ class TaskRunner extends ChangeNotifier {
     String? failureMessage;
     final seen = <String>{};
     String? apiKey;
-    notifyListeners();
+    _notifyTask(id);
     try {
-      if (attempt == task.attempt) {
+      // 并发 drain 读到的 attempt 可能落后于实际认领的轮次。异步供应商
+      // 以认领后的持久化断点为准，不能把继续查询误判成重新提交。
+      final adapter = task.input.provider.adapterId;
+      if (attempt == task.attempt || adapter == 'wavespeed' || adapter == 'evolink') {
         checkpoints.addAll(await store.remoteCheckpoints(id, attempt));
+      }
+      if (attempt == task.attempt && checkpoints.isEmpty) {
+        throw StateError('缺少远端任务关联，无法安全恢复');
+      }
+      if (checkpoints.isNotEmpty) {
         final outputs = await store.db.query('task_assets', columns: ['position'],
           where: "task_id = ? AND attempt = ? AND role = 'output'", whereArgs: [id, attempt]);
         savedPositions.addAll(outputs.map((row) => row['position'] as int));
         saved = savedPositions.length;
-        if (checkpoints.isEmpty) throw StateError('缺少远端任务关联，无法安全恢复');
       }
       final failure = await store.pipelineFailure(id);
       // 已固定的输入是上次预处理真正发出去的内容；重跑时不再重复预处理。
@@ -186,6 +246,7 @@ class TaskRunner extends ChangeNotifier {
         if (_cancelled.contains(id)) return;
         int? nextCheckpoint;
         Stream<GenerationEvent> events() async* {
+          if (_cancelled.contains(id)) return;
           if (!recovering) {
             yield* client.generate(effective, key);
             return;
@@ -214,7 +275,7 @@ class TaskRunner extends ChangeNotifier {
           if (_cancelled.contains(id)) break;
           if (event.kind == 'preview' && event.bytes != null) {
             previews[id] = event.bytes!;
-            notifyListeners();
+            _publishPreview(id);
           } else if (event.kind == 'image') {
             if (!recovering && !effective.provider.protocol.isAsync &&
                 effective.provider.adapterId != 'wavespeed' && effective.provider.adapterId != 'evolink' &&
@@ -312,35 +373,43 @@ class TaskRunner extends ChangeNotifier {
       if (!_cancelled.contains(id)) {
         final message = safeError(error, secret: apiKey);
         failureMessage = message;
-        await store.db.update(
-          'attempts',
-          {'error': message},
-          where: 'task_id = ? AND number = ?',
-          whereArgs: [id, attempt],
-        );
-        await store.db.insert('errors', {
-          'id': newId(),
-          'task_id': id,
-          'message': message,
-          'created_at': DateTime.now().toUtc().toIso8601String(),
-        });
+        try {
+          await store.db.update(
+            'attempts',
+            {'error': message},
+            where: 'task_id = ? AND number = ?',
+            whereArgs: [id, attempt],
+          );
+          await store.db.insert('errors', {
+            'id': newId(),
+            'task_id': id,
+            'message': message,
+            'created_at': DateTime.now().toUtc().toIso8601String(),
+          });
+        } on Object catch (logError) {
+          debugPrint('写入任务错误记录失败：${logError.runtimeType}');
+        }
       }
     } finally {
-      if (!keepRemoteAttempt || _cancelled.contains(id)) {
-        await store.db.update(
-          'attempts',
-          {'ended_at': DateTime.now().toUtc().toIso8601String()},
-          where: 'task_id = ? AND number = ?',
-          whereArgs: [id, attempt],
-        );
+      try {
+        if (!keepRemoteAttempt || _cancelled.contains(id)) {
+          await store.db.update(
+            'attempts',
+            {'ended_at': DateTime.now().toUtc().toIso8601String()},
+            where: 'task_id = ? AND number = ?',
+            whereArgs: [id, attempt],
+          );
+        }
+      } finally {
+        // 即使诊断或结束时间写入失败，也不能把任务留在 running。
+        if (failureMessage != null && !_cancelled.contains(id)) {
+          await store.transition(
+            id, TaskStatus.running,
+            saved > 0 ? TaskStatus.partialError : TaskStatus.error,
+            error: failureMessage,
+          );
+        }
       }
-    }
-    if (failureMessage != null && !_cancelled.contains(id)) {
-      await store.transition(
-        id, TaskStatus.running,
-        saved > 0 ? TaskStatus.partialError : TaskStatus.error,
-        error: failureMessage,
-      );
     }
   }
 
@@ -443,11 +512,12 @@ class TaskRunner extends ChangeNotifier {
             isCancelled: () => _cancelled.contains(id),
           );
           if (_cancelled.contains(id)) return;
-          await store.recordDerivedImage(
+          final derivedId = await store.recordDerivedImage(
             source: source,
             result: result,
             step: step,
           );
+          _notifyTask(derivedId);
           source = result;
         } catch (error) {
           if (_cancelled.contains(id)) return;

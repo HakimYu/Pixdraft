@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 
 import 'data/studio_store.dart';
 import 'features/backup/backup_page.dart';
+import 'features/studio_theme.dart';
 import 'features/backup/backup_service.dart';
 import 'features/create/create_page.dart';
 import 'features/plugins/plugin_tools_page.dart';
@@ -73,8 +74,8 @@ class _ImageStudioAppState extends State<ImageStudioApp> {
   Widget build(BuildContext context) => MaterialApp(
     title: 'Pixdraft',
     debugShowCheckedModeBanner: false,
-    theme: _themeData(Brightness.light),
-    darkTheme: _themeData(Brightness.dark),
+    theme: studioTheme(Brightness.light),
+    darkTheme: studioTheme(Brightness.dark),
     themeMode: _theme,
     home: FutureBuilder<StudioStore>(
       future: _opening,
@@ -118,77 +119,6 @@ class _ImageStudioAppState extends State<ImageStudioApp> {
       },
     ),
   );
-  ThemeData _themeData(Brightness brightness) {
-    final dark = brightness == Brightness.dark;
-    final scheme =
-        ColorScheme.fromSeed(
-          seedColor: const Color(0xff3b82f6),
-          brightness: brightness,
-        ).copyWith(
-          primary: const Color(0xff3b82f6),
-          onPrimary: Colors.white,
-          surface: dark ? const Color(0xff111827) : Colors.white,
-        );
-    final base = ThemeData(
-      useMaterial3: true,
-      brightness: brightness,
-      colorScheme: scheme,
-    );
-    return base.copyWith(
-      scaffoldBackgroundColor: dark
-          ? const Color(0xff030712)
-          : const Color(0xfff9fafb),
-      dividerColor: dark ? const Color(0xff374151) : const Color(0xffe5e7eb),
-      appBarTheme: AppBarTheme(
-        backgroundColor: scheme.surface,
-        surfaceTintColor: Colors.transparent,
-        centerTitle: false,
-        titleTextStyle: base.textTheme.titleLarge!.copyWith(
-          fontSize: 20,
-          fontWeight: FontWeight.w700,
-          color: scheme.onSurface,
-        ),
-      ),
-      cardTheme: CardThemeData(
-        color: scheme.surface,
-        elevation: 0,
-        margin: const EdgeInsets.only(bottom: 12),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(
-            color: dark ? const Color(0xff374151) : const Color(0xffe5e7eb),
-          ),
-        ),
-      ),
-      inputDecorationTheme: InputDecorationTheme(
-        filled: true,
-        fillColor: dark ? const Color(0xff111827) : const Color(0xfff9fafb),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: BorderSide(
-            color: dark ? const Color(0xff374151) : const Color(0xffe5e7eb),
-          ),
-        ),
-        border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: BorderSide(
-            color: dark ? const Color(0xff374151) : const Color(0xffe5e7eb),
-          ),
-        ),
-      ),
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          minimumSize: const Size(48, 48),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
-      ),
-      outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(minimumSize: const Size(48, 48)),
-      ),
-    );
-  }
 }
 
 class StudioHome extends StatefulWidget {
@@ -206,7 +136,7 @@ class StudioHome extends StatefulWidget {
 }
 
 class _StudioHomeState extends State<StudioHome> with WidgetsBindingObserver {
-  StreamSubscription<void>? _changes;
+  StreamSubscription<String?>? _changes;
   PluginRegistry? _registry;
   Future<PluginRegistry>? _loadingPlugins;
   late final _updates = AppUpdates(widget.store);
@@ -247,7 +177,12 @@ class _StudioHomeState extends State<StudioHome> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _changes = BackgroundTasks.changes.listen((_) => widget.store.refresh());
+    // 进程内执行与页面共享同一份 store，落库时已经通知过，只有独立服务需要转发。
+    if (BackgroundTasks.usesService) {
+      _changes = BackgroundTasks.changes.listen(
+        (id) => widget.store.refresh(taskId: id),
+      );
+    }
     unawaited(_plugins().then<void>((_) {}).catchError((Object _) {}));
     if (!kIsWeb) WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_checkForUpdate()));
   }
@@ -370,160 +305,159 @@ class _StudioHomeState extends State<StudioHome> with WidgetsBindingObserver {
         builder: (_) => StatefulBuilder(
           builder: (context, update) => Scaffold(
             appBar: AppBar(title: const Text('设置')),
-            body: ListView(
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.hub_outlined),
-                  title: const Text('供应商与模型'),
-                  subtitle: const Text('连接服务、管理密钥和请求选项'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: _providers,
-                ),
-                ListTile(
-                  leading: const Icon(Icons.folder_outlined),
-                  title: const Text('分类管理'),
-                  subtitle: const Text('新建、重命名与删除作品分类'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => CategoriesPage(store: widget.store),
+            body: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 760),
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 24),
+                  children: [
+                    _settingsGroup('工作台'),
+                    ListTile(
+                      leading: const Icon(Icons.hub_outlined),
+                      title: const Text('供应商与模型'),
+                      subtitle: const Text('连接服务、管理密钥和请求选项'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _providers,
                     ),
-                  ),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.inventory_2_outlined),
-                  title: const Text('备份与恢复'),
-                  subtitle: const Text('导出本地数据、从备份恢复工作台'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => BackupPage(store: widget.store),
+                    ListTile(
+                      leading: const Icon(Icons.folder_outlined),
+                      title: const Text('分类管理'),
+                      subtitle: const Text('新建、重命名与删除作品分类'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => CategoriesPage(store: widget.store)),
+                      ),
                     ),
-                  ),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.error_outline),
-                  title: const Text('错误记录'),
-                  subtitle: const Text('最近 15 天的生成错误'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => ErrorLogPage(store: widget.store),
+                    ListTile(
+                      leading: const Icon(Icons.inventory_2_outlined),
+                      title: const Text('备份与恢复'),
+                      subtitle: const Text('导出本地数据、从备份恢复工作台'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => BackupPage(store: widget.store)),
+                      ),
                     ),
-                  ),
-                ),
-                if (!kIsWeb) ListTile(
-                  leading: const Icon(Icons.extension_outlined),
-                  title: const Text('插件'),
-                  subtitle: const Text('安装本地扩展，启用或停用供应商适配器'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () async {
-                    await Navigator.push(
-                      context,
-                      MaterialPageRoute<void>(
-                        builder: (_) => PluginsPage(
-                          store: widget.store,
-                          manager: _registry?.manager,
+                    ListTile(
+                      leading: const Icon(Icons.error_outline),
+                      title: const Text('错误记录'),
+                      subtitle: const Text('最近 15 天的生成错误'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => ErrorLogPage(store: widget.store)),
+                      ),
+                    ),
+                    if (!kIsWeb)
+                      ListTile(
+                        leading: const Icon(Icons.extension_outlined),
+                        title: const Text('插件'),
+                        subtitle: const Text('安装本地扩展，启用或停用供应商适配器'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () async {
+                          await Navigator.push(
+                            context,
+                            MaterialPageRoute<void>(
+                              builder: (_) => PluginsPage(store: widget.store, manager: _registry?.manager),
+                            ),
+                          );
+                          await _reloadPlugins();
+                        },
+                      ),
+                    if (!kIsWeb)
+                      ListTile(
+                        leading: const Icon(Icons.handyman_outlined),
+                        title: const Text('图片工具'),
+                        subtitle: const Text('用插件在本地处理已有图片'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(builder: (_) => PluginToolsPage(store: widget.store)),
                         ),
                       ),
-                    );
-                    await _reloadPlugins();
-                  },
-                ),
-                if (!kIsWeb) ListTile(
-                  leading: const Icon(Icons.handyman_outlined),
-                  title: const Text('图片工具'),
-                  subtitle: const Text('用插件在本地处理已有图片'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => PluginToolsPage(store: widget.store),
+                    _settingsGroup('外观与运行'),
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: DropdownButtonFormField<ThemeMode>(
+                        key: ValueKey(selectedTheme),
+                        initialValue: selectedTheme,
+                        decoration: const InputDecoration(labelText: '外观'),
+                        items: const [
+                          DropdownMenuItem(value: ThemeMode.system, child: Text('跟随系统')),
+                          DropdownMenuItem(value: ThemeMode.light, child: Text('浅色')),
+                          DropdownMenuItem(value: ThemeMode.dark, child: Text('深色')),
+                        ],
+                        onChanged: (v) {
+                          if (v != null) {
+                            widget.onTheme(v);
+                            update(() => selectedTheme = v);
+                          }
+                        },
+                      ),
                     ),
-                  ),
-                ),
-                const Divider(),
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: DropdownButtonFormField<ThemeMode>(
-                    key: ValueKey(selectedTheme),
-                    initialValue: selectedTheme,
-                    decoration: const InputDecoration(labelText: '外观'),
-                    items: const [
-                      DropdownMenuItem(
-                        value: ThemeMode.system,
-                        child: Text('跟随系统'),
-                      ),
-                      DropdownMenuItem(
-                        value: ThemeMode.light,
-                        child: Text('浅色'),
-                      ),
-                      DropdownMenuItem(
-                        value: ThemeMode.dark,
-                        child: Text('深色'),
-                      ),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) {
-                        widget.onTheme(v);
-                        update(() => selectedTheme = v);
-                      }
-                    },
-                  ),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.play_circle_outline),
-                  title: const Text('继续处理排队任务'),
-                  subtitle: const Text(kIsWeb ? '请在任务完成前保持此标签页打开' : '任务执行未启动时可从这里重试'),
-                  onTap: () async {
-                    final messenger = ScaffoldMessenger.of(context);
-                    final result = await BackgroundTasks.start(store: widget.store);
-                    messenger.showSnackBar(
-                      SnackBar(content: Text(result.message ?? '后台执行已启动')),
-                    );
-                  },
-                ),
-                if (!kIsWeb) ListTile(
-                  leading: const Icon(Icons.system_update_outlined),
-                  title: const Text('应用更新'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(context, MaterialPageRoute<void>(
-                    builder: (_) => UpdatePage(updates: _updates, version: _version),
-                  )),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.info_outline),
-                  title: const Text('关于 Pixdraft'),
-                  subtitle: FutureBuilder<String?>(
-                    future: _version,
-                    builder: (_, snapshot) => Text(snapshot.data == null
-                        ? '本地图片创作工作台' : '本地图片创作工作台 · ${snapshot.data}'),
-                  ),
-                  onTap: () async {
-                    final version = await _version;
-                    if (!context.mounted) return;
-                    showAboutDialog(
-                      context: context,
-                      applicationName: 'Pixdraft',
-                      applicationVersion: version,
-                      children: [
-                        const Text(
-                          kIsWeb
-                              ? '数据和密钥保存在当前浏览器的站点存储。生成请求直接发给你配置的供应商；服务需允许跨域请求。关闭标签页会中断执行。'
-                              : '创作数据保存在本机，API 密钥保存在系统安全存储。生成请求发送给你配置的供应商。\n\n参考 GPT_Image_Playground（MIT）设计与协议。',
+                    ListTile(
+                      leading: const Icon(Icons.play_circle_outline),
+                      title: const Text('继续处理排队任务'),
+                      subtitle: const Text(kIsWeb ? '请在任务完成前保持此标签页打开' : '任务执行未启动时可从这里重试'),
+                      onTap: () async {
+                        final messenger = ScaffoldMessenger.of(context);
+                        final result = await BackgroundTasks.start(store: widget.store);
+                        messenger.showSnackBar(SnackBar(content: Text(result.message ?? '后台执行已启动')));
+                      },
+                    ),
+                    _settingsGroup('关于'),
+                    if (!kIsWeb)
+                      ListTile(
+                        leading: const Icon(Icons.system_update_outlined),
+                        title: const Text('应用更新'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => UpdatePage(updates: _updates, version: _version),
+                          ),
                         ),
-                      ],
-                    );
-                  },
+                      ),
+                    ListTile(
+                      leading: const Icon(Icons.info_outline),
+                      title: const Text('关于 Pixdraft'),
+                      subtitle: FutureBuilder<String?>(
+                        future: _version,
+                        builder: (_, snapshot) =>
+                            Text(snapshot.data == null ? '本地图片创作工作台' : '本地图片创作工作台 · ${snapshot.data}'),
+                      ),
+                      onTap: () async {
+                        final version = await _version;
+                        if (!context.mounted) return;
+                        showAboutDialog(
+                          context: context,
+                          applicationName: 'Pixdraft',
+                          applicationVersion: version,
+                          children: [
+                            const Text(
+                              kIsWeb ? '数据和密钥保存在当前浏览器的站点存储。生成请求直接发给你配置的供应商；服务需允许跨域请求。关闭标签页会中断执行。' : '创作数据保存在本机，API 密钥保存在系统安全存储。生成请求发送给你配置的供应商。\n\n参考 GPT_Image_Playground（MIT）设计与协议。',
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
       ),
     );
   }
+
+  Widget _settingsGroup(String name) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),
+    child: Text(
+      name,
+      style: Theme.of(context).textTheme.titleSmall?.copyWith(color: Theme.of(context).colorScheme.primary),
+    ),
+  );
 }

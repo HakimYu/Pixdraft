@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'generated_image_actions.dart';
 import 'image_preview.dart';
+import 'masonry_layout.dart';
+import 'task_center.dart';
 
 import '../../data/studio_store.dart';
 import 'package:file_picker/file_picker.dart';
@@ -30,8 +32,63 @@ const taskLabels = <TaskStatus, String>{
   TaskStatus.interrupted: '已中断',
 };
 
+enum _Layout {
+  history('history', '历史'),
+  masonry('masonry', '瀑布流'),
+  grid('grid', '网格');
+
+  const _Layout(this.id, this.label);
+  final String id, label;
+}
+
+Future<void> _moveToTrash(BuildContext context, StudioStore store, Set<String> ids) async {
+  final messenger = ScaffoldMessenger.of(context);
+  final changes = {'deleted_at': DateTime.now().toUtc().toIso8601String()};
+  if (ids.length == 1) {
+    await store.updateTask(ids.single, changes);
+  } else {
+    await store.updateTasks(ids, changes);
+  }
+  if (!messenger.mounted) return;
+  messenger.clearSnackBars();
+  messenger.showSnackBar(
+    SnackBar(
+      content: Text('已将 ${ids.length} 个任务移入回收站'),
+      action: SnackBarAction(
+        label: '撤销',
+        onPressed: () async {
+          try {
+            await store.updateTasks(ids, {'deleted_at': null});
+          } catch (_) {
+            if (messenger.mounted) {
+              messenger.showSnackBar(const SnackBar(content: Text('无法撤销，请在回收站核对任务状态')));
+            }
+          }
+        },
+      ),
+    ),
+  );
+}
+
 class GalleryPage extends StatefulWidget {
-  const GalleryPage({super.key, required this.store, required this.reuse, required this.retry, required this.cancel, this.resumeRemote, this.trash = false, this.title, this.headerActions = const [], this.composer, this.sidebar});
+  const GalleryPage({
+    super.key,
+    required this.store,
+    required this.reuse,
+    required this.retry,
+    required this.cancel,
+    this.resumeRemote,
+    this.trash = false,
+    this.title,
+    this.headerActions = const [],
+    this.composer,
+    this.sidebar,
+    this.onBackToWorks,
+    this.activeCount,
+  });
+  final VoidCallback? onBackToWorks;
+  bool get tasksOpen => onBackToWorks != null;
+  final ValueNotifier<int>? activeCount;
   final StudioStore store;
   final bool trash;
   final String? title;
@@ -59,58 +116,188 @@ class _GalleryPageState extends State<GalleryPage> {
   OutputPosition? _returnPosition;
   String? _historyAnchorTask;
   double _historyViewportAnchor = 0;
+  static const _scrollGutter = 22.0;
   static const _gridGap = 8.0;
-  static const _gridPadding = EdgeInsets.fromLTRB(12, 12, 0, 12);
+  static const _gridPadding = EdgeInsets.fromLTRB(14, 4, 0, 14);
   String _search = '';
+  Timer? _searchTimer;
+  final _searchText = <String, String>{};
+  Map<String, String> _categoryNames = {};
+  List<StudioTask> _visible = [];
+  List<GeneratedOutput>? _outputs;
+  List<GeneratedOutput> get _images => _outputs ??= generatedOutputs(_visible);
+  bool _batchBusy = false;
   TaskStatus? _status;
   String? _category, _error;
-  bool _favorites = false, _pure = false, _loading = true;
+  bool _favorites = false, _loading = true;
+  _Layout _layout = _Layout.history;
+  bool _layoutChosen = false;
+  bool get _pure => _layout != _Layout.history;
+  MasonryLayout? _masonry;
   bool get _trash => widget.trash;
   Future<void>? _reloadInFlight;
-  bool _reloadRequested = false;
+  bool _fullReloadRequested = false;
+  final _pendingTasks = <String>{};
 
   @override
   void initState() {
     super.initState();
-    widget.store.addListener(_reload);
+    widget.store.addListener(_storeChanged);
+    if (!_trash) unawaited(_restoreLayout());
     unawaited(_reload());
   }
   @override
   void dispose() {
-    widget.store.removeListener(_reload);
+    widget.store.removeListener(_storeChanged);
+    _searchTimer?.cancel();
     _searchController.dispose();
     _scroll.dispose();
     super.dispose();
   }
-  Future<void> _reload() {
-    _reloadRequested = true;
-    return _reloadInFlight ??= _readGallery().whenComplete(() => _reloadInFlight = null);
+  void _storeChanged() {
+    unawaited(_reload(ids: widget.store.changedTaskIds));
+  }
+
+  Future<void> _reload({Set<String>? ids}) {
+    if (ids == null) {
+      _fullReloadRequested = true;
+    } else {
+      _pendingTasks.addAll(ids);
+    }
+    return _reloadInFlight ??= Future.microtask(_readGallery);
   }
 
   Future<void> _readGallery() async {
-    while (mounted && _reloadRequested) {
-      _reloadRequested = false;
+    while (mounted && (_fullReloadRequested || _pendingTasks.isNotEmpty)) {
+      final full = _fullReloadRequested || _loading || _error != null;
+      _fullReloadRequested = false;
+      final ids = Set.of(_pendingTasks);
+      _pendingTasks.clear();
       try {
-        final tasks = await widget.store.tasks();
-        final categories = await widget.store.categories();
+        final tasks = full ? await widget.store.tasks() : await _readChanges(ids);
+        final categories = full ? await widget.store.categories() : _categories;
         if (!mounted) return;
-        setState(() { _tasks = tasks; _categories = categories; _loading = false; _error = null; });
+        setState(() {
+          final anchor = _historyAnchorTask;
+          final previous = anchor != null && (full || ids.contains(anchor))
+              ? _visible.indexWhere((t) => t.id == anchor)
+              : -1;
+          _tasks = tasks;
+          widget.activeCount?.value = tasks.where((t) => t.deletedAt == null && isActiveTask(t)).length;
+          if (full) {
+            _categories = categories;
+            _categoryNames = {
+              for (final c in categories) c['id'] as String: c['name'] as String,
+            };
+            _searchText.clear();
+          } else {
+            for (final id in ids) {
+              _searchText.remove(id);
+            }
+          }
+          _applyFilters(changed: full ? null : ids);
+          if (_selected.isNotEmpty) {
+            _selected.retainAll(tasks.where((t) => (t.deletedAt != null) == _trash).map((t) => t.id));
+          }
+          _loading = false;
+          _error = null;
+          // 删除跨轮返回的定位卡片时，保留邻近行作为零点，避免跳回首屏。
+          if (previous >= 0) {
+            final visible = _visible;
+            if (!visible.any((t) => t.id == anchor)) {
+              _historyAnchorTask = visible.isEmpty ? null : visible[previous.clamp(0, visible.length - 1)].id;
+            }
+          }
+        });
       } catch (_) {
         if (mounted) setState(() { _error = '读取作品失败，请重试'; _loading = false; });
       }
     }
+    _reloadInFlight = null;
   }
+
+  Future<List<StudioTask>> _readChanges(Set<String> ids) async {
+    final changes = await widget.store.tasksByIds(ids);
+    final updates = {for (final task in changes) task.id: task};
+    final tasks = <StudioTask>[];
+    for (final old in _tasks) {
+      if (!ids.contains(old.id)) {
+        tasks.add(old);
+      } else if (updates.remove(old.id) case final updated?) {
+        tasks.add(updated);
+      }
+    }
+    if (updates.isEmpty) return tasks;
+    final added = updates.values.toList()..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    final merged = <StudioTask>[];
+    var i = 0;
+    for (final task in tasks) {
+      while (i < added.length && !added[i].createdAt.isBefore(task.createdAt)) {
+        merged.add(added[i++]);
+      }
+      merged.add(task);
+    }
+    return merged..addAll(added.skip(i));
+  }
+
   Future<void> _act(Future<void> Function() action) async {
-    try { await action(); } catch (_) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('操作失败，请重试')));
+    try {
+      await action();
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is StateError ? error.message : '操作失败，请重试';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
     }
   }
-  List<StudioTask> get _visible => _tasks.where((t) =>
-    (t.deletedAt != null) == _trash && (!_favorites || t.favorite) &&
-    (_status == null || t.status == _status) &&
-    (_category == null || (_category == '' ? t.categoryId == null : t.categoryId == _category)) &&
-    '${t.input.prompt} ${t.input.provider.name} ${taskLabels[t.status]} ${t.input.params.toJson().values.join(' ')} ${_categories.where((c) => c['id'] == t.categoryId).firstOrNull?['name'] ?? ''}'.toLowerCase().contains(_search.toLowerCase())
-  ).toList();
+
+  String _textFor(StudioTask task) => _searchText.putIfAbsent(task.id, () {
+    final input = task.input;
+    return '${input.prompt} ${input.provider.name} ${taskLabels[task.status]} '
+        '${input.params.toJson().values.join(' ')} ${_categoryNames[task.categoryId] ?? ''}'.toLowerCase();
+  });
+
+  void _applyFilters({Set<String>? changed}) {
+    // 无输出任务在排队、运行之间转换时，保留已排好的图片坐标。
+    if (_outputs != null && (changed == null ||
+        _outputs!.any((o) => changed.contains(o.task.id)) ||
+        _tasks.any((t) => t.outputs.isNotEmpty && changed.contains(t.id)))) {
+      _outputs = null;
+      _masonry = null;
+    }
+    _visible = _tasks.where((t) =>
+        (t.deletedAt != null) == _trash && (!_favorites || t.favorite) &&
+        (_status == null || t.status == _status) &&
+        (_category == null || (_category == '' ? t.categoryId == null : t.categoryId == _category)) &&
+        (_search.isEmpty || _textFor(t).contains(_search))).toList();
+  }
+
+  void _filter(VoidCallback change) => setState(() {
+    change();
+    _applyFilters();
+  });
+
+  void _searchChanged(String value) {
+    _searchTimer?.cancel();
+    if (value.isEmpty || _tasks.length < 400) {
+      _filter(() => _search = value.toLowerCase());
+      return;
+    }
+    _searchTimer = Timer(const Duration(milliseconds: 160), () async {
+      // 长历史首次搜索才构建索引，分段让出事件循环；后续只失效变更的任务。
+      final slice = Stopwatch()..start();
+      final tasks = _tasks;
+      for (final task in tasks) {
+        _textFor(task);
+        if (slice.elapsedMilliseconds >= 4) {
+          await Future<void>.delayed(Duration.zero);
+          if (!mounted || _searchController.text != value) return;
+          if (tasks != _tasks) break;
+          slice.reset();
+        }
+      }
+      _filter(() => _search = value.toLowerCase());
+    });
+  }
 
   Future<void> _importImage() => _act(() async {
     final files = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg'], webOptions: localFilePickerOptions());
@@ -143,60 +330,303 @@ class _GalleryPageState extends State<GalleryPage> {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(fileShareAlternative)));
     }
   });
+  Future<void> _restoreLayout() async {
+    final String? id;
+    try {
+      id = await widget.store.readGalleryLayout();
+    } catch (_) {
+      // 偏好损坏或不可读时仍可按默认历史浏览作品。
+      return;
+    }
+    if (!mounted || _layoutChosen) return;
+    final saved = _Layout.values.where((mode) => mode.id == id).firstOrNull;
+    if (saved != null && saved != _layout) setState(() => _layout = saved);
+  }
+
+  void _selectLayout(_Layout mode) {
+    // 恢复完成前点选已高亮的「历史」也算主动选择。
+    _layoutChosen = true;
+    if (_layout != mode) setState(() => _layout = mode);
+    if (!_trash) unawaited(_act(() => widget.store.saveGalleryLayout(mode.id)));
+  }
+
+  Widget _mode(_Layout mode) {
+    final selected = _layout == mode;
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: Tooltip(
+        message: switch (mode) {
+          _Layout.history => _pure ? '显示任务信息' : '任务历史',
+          _Layout.masonry => mode.label,
+          _Layout.grid => '纯图模式',
+        },
+        child: ChoiceChip(
+          showCheckmark: false,
+          label: Text(mode.label),
+          labelStyle: Theme.of(context).textTheme.labelLarge!
+              .copyWith(color: selected ? colors.onPrimary : colors.onSurface),
+          selectedColor: colors.primary,
+          selected: selected,
+          onSelected: (_) => _selectLayout(mode),
+        ),
+      ),
+    );
+  }
+
+  Widget _taskCenter() {
+    if (_loading) return const Center(child: CircularProgressIndicator());
+    if (_error != null) {
+      return Center(
+        child: TextButton(onPressed: _reload, child: Text(_error!)),
+      );
+    }
+    return TaskCenter(
+      tasks: _tasks,
+      labels: taskLabels,
+      onRefresh: _reload,
+      onDetail: (task) => _detail(task.id),
+      onCancel: (task) => _act(() => widget.cancel(task.id)),
+      onRetry: _retryTask,
+      preview: (task) {
+        if (isActiveTask(task)) return _TaskPreview(key: ValueKey(task.id), id: task.id);
+        if (task.outputs.isEmpty) return const Icon(Icons.image_not_supported_outlined);
+        return previewThumbnail(widget.store, task.outputs.first, fit: BoxFit.cover);
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final tasks = _visible;
-    final images = _pure ? generatedOutputs(tasks) : const <GeneratedOutput>[];
+    final images = _pure && !widget.tasksOpen ? _images : const <GeneratedOutput>[];
     return Scaffold(
       resizeToAvoidBottomInset: widget.composer == null,
-      appBar: AppBar(title: Text(_trash ? '回收站' : widget.title ?? '作品'), actions: widget.headerActions),
+      appBar: AppBar(
+        title: Text(_trash ? '回收站' : widget.title ?? '作品'),
+        leading: widget.tasksOpen
+            ? IconButton(tooltip: '返回作品', onPressed: widget.onBackToWorks, icon: const Icon(Icons.arrow_back))
+            : widget.title != null
+            ? Icon(Icons.layers_outlined, color: Theme.of(context).colorScheme.primary)
+            : null,
+        titleSpacing: widget.title != null ? 0 : null,
+        actions: [...widget.headerActions, const SizedBox(width: 6)],
+      ),
       bottomNavigationBar: _trash ? null : widget.composer,
-      body: SafeArea(top: false, bottom: widget.composer == null, child: Row(children: [
-        if (widget.sidebar != null) ...[
-          widget.sidebar!,
-          const VerticalDivider(width: 1),
-        ],
-        Expanded(key: const ValueKey('gallery-results'), child: LayoutBuilder(builder: (context, constraints) {
-          final filters = Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: TextField(controller: _searchController, onChanged: (v) => setState(() => _search = v), decoration: InputDecoration(prefixIcon: const Icon(Icons.search), hintText: '搜索提示词、参数、供应商、分类…', suffixIcon: _search.isEmpty ? null : IconButton(tooltip: '清空搜索', onPressed: () { _searchController.clear(); setState(() => _search = ''); }, icon: const Icon(Icons.close))))),
-        SizedBox(height: 56, child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
-          Padding(padding: const EdgeInsets.only(right: 8), child: FilterChip(label: const Text('收藏'), selected: _favorites, onSelected: (v) => setState(() => _favorites = v))),
-          Padding(padding: const EdgeInsets.only(right: 8), child: PopupMenuButton<String>(tooltip: '筛选状态', onSelected: (v) => setState(() => _status = v == 'all' ? null : TaskStatus.values.byName(v)), itemBuilder: (_) => [const PopupMenuItem(value: 'all', child: Text('全部状态')), for (final entry in taskLabels.entries) PopupMenuItem(value: entry.key.name, child: Text(entry.value))], child: Chip(avatar: const Icon(Icons.tune, size: 18), label: Text(_status == null ? '全部状态' : taskLabels[_status]!)))),
-          Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(label: const Text('全部分类'), selected: _category == null, onSelected: (_) => setState(() => _category = null))),
-          Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(label: const Text('未分类'), selected: _category == '', onSelected: (_) => setState(() => _category = ''))),
-          for (final c in _categories) Padding(padding: const EdgeInsets.only(right: 8), child: ChoiceChip(label: Text(c['name'] as String), selected: _category == c['id'], onSelected: (_) => setState(() => _category = c['id'] as String))),
-        ])),
-        Padding(padding: const EdgeInsets.symmetric(horizontal: 12), child: Row(children: [
-          Expanded(child: Text(_selected.isEmpty ? '${tasks.length} 个任务' : '已选择 ${_selected.length} 项', style: Theme.of(context).textTheme.bodySmall)),
-          if (_selected.isNotEmpty) ...[
-            IconButton(tooltip: '全选当前结果', onPressed: () => setState(() => _selected.addAll(tasks.map((t) => t.id))), icon: const Icon(Icons.select_all)),
-            PopupMenuButton<String>(key: _batchMenuKey, tooltip: '批量操作', onSelected: _batchAction, itemBuilder: (_) => [
-              const PopupMenuItem(value: 'favorite', child: Text('批量收藏')),
-              const PopupMenuItem(value: 'unfavorite', child: Text('取消收藏')),
-              if (!kIsWeb) const PopupMenuItem(value: 'share', child: Text('批量导出图片')),
-              if (!kIsWeb) const PopupMenuItem(value: 'plugins', child: Text('本地处理图片')),
-              const PopupMenuItem(value: 'category', child: Text('设置分类')),
-              PopupMenuItem(value: 'trash', child: Text(_trash ? '恢复' : '移入回收站')),
-              if (_trash) const PopupMenuItem(value: 'purge', child: Text('永久删除')),
-            ]),
-            IconButton(tooltip: '取消选择', onPressed: () => setState(_selected.clear), icon: const Icon(Icons.close)),
-          ] else ...[
-            IconButton(tooltip: '导入图片', onPressed: _importImage, icon: const Icon(Icons.add_photo_alternate_outlined)),
-            IconButton(tooltip: _pure ? '显示任务信息' : '纯图模式', onPressed: () => setState(() => _pure = !_pure), icon: Icon(_pure ? Icons.view_agenda_outlined : Icons.grid_view_outlined)),
-            if (!_trash) IconButton(tooltip: '回收站', icon: const Icon(Icons.delete_outline), onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => GalleryPage(store: widget.store, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel, trash: true)))),
-          ],
-        ])),
-        if (_error != null) ListTile(title: Text(_error!), trailing: TextButton(onPressed: _reload, child: const Text('重试'))),
-          ]);
-          return Column(children: [
-            ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: constraints.maxHeight * .6),
-              child: SingleChildScrollView(primary: false, child: filters),
+      body: SafeArea(
+        top: false,
+        bottom: widget.composer == null,
+        child: Row(
+          children: [
+            if (widget.sidebar != null) ...[
+              Padding(padding: const EdgeInsets.fromLTRB(12, 6, 0, 14), child: widget.sidebar!),
+            ],
+            Expanded(
+              key: const ValueKey('gallery-results'),
+              child: widget.tasksOpen
+                  ? _taskCenter()
+                  : LayoutBuilder(
+                      builder: (context, constraints) {
+                        final filters = Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
+                              child: TextField(
+                                controller: _searchController,
+                                onChanged: _searchChanged,
+                                decoration: InputDecoration(
+                                  fillColor: Theme.of(context).colorScheme.surface,
+                                  isDense: true,
+                                  prefixIcon: const Icon(Icons.search),
+                                  hintText: '搜索提示词、参数、供应商、分类…',
+                                  suffixIconConstraints: const BoxConstraints(),
+                                  suffixIcon: ValueListenableBuilder(
+                                    valueListenable: _searchController,
+                                    builder: (_, value, _) => value.text.isEmpty
+                                        ? const SizedBox.shrink()
+                                        : IconButton(
+                                            tooltip: '清空搜索',
+                                            onPressed: () {
+                                              _searchController.clear();
+                                              _searchChanged('');
+                                            },
+                                            icon: const Icon(Icons.close),
+                                          ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            SizedBox(
+                              height: 52,
+                              child: ListView(
+                                scrollDirection: Axis.horizontal,
+                                padding: const EdgeInsets.symmetric(horizontal: 14),
+                                children: [
+                                  for (final mode in _Layout.values) _mode(mode),
+                                  const VerticalDivider(indent: 16, endIndent: 16, width: 16),
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: FilterChip(
+                                      label: const Text('收藏'),
+                                      selected: _favorites,
+                                      onSelected: (v) => _filter(() => _favorites = v),
+                                    ),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: ChoiceChip(
+                                      label: const Text('全部分类'),
+                                      selected: _category == null,
+                                      onSelected: (_) => _filter(() => _category = null),
+                                    ),
+                                  ),
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: ChoiceChip(
+                                      label: const Text('未分类'),
+                                      selected: _category == '',
+                                      onSelected: (_) => _filter(() => _category = ''),
+                                    ),
+                                  ),
+                                  for (final c in _categories)
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: ChoiceChip(
+                                        label: Text(c['name'] as String),
+                                        selected: _category == c['id'],
+                                        onSelected: (_) => _filter(() => _category = c['id'] as String),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      _selected.isEmpty
+                                          ? (_pure ? '${images.length} 张图片' : '${tasks.length} 个任务')
+                                          : '已选择 ${_selected.length} 项',
+                                      style: Theme.of(context).textTheme.titleSmall,
+                                    ),
+                                  ),
+                                  if (_selected.isNotEmpty) ...[
+                                    IconButton(
+                                      tooltip: '全选当前结果',
+                                      onPressed: () => setState(
+                                        () => _selected.addAll(
+                                          _pure ? images.map((o) => o.task.id) : tasks.map((t) => t.id),
+                                        ),
+                                      ),
+                                      icon: const Icon(Icons.select_all),
+                                    ),
+                                    PopupMenuButton<String>(
+                                      key: _batchMenuKey,
+                                      enabled: !_batchBusy,
+                                      tooltip: '批量操作',
+                                      onSelected: _batchAction,
+                                      itemBuilder: (_) => [
+                                        const PopupMenuItem(value: 'favorite', child: Text('批量收藏')),
+                                        const PopupMenuItem(value: 'unfavorite', child: Text('取消收藏')),
+                                        if (!kIsWeb)
+                                          const PopupMenuItem(value: 'share', child: Text('批量导出图片')),
+                                        if (!kIsWeb)
+                                          const PopupMenuItem(value: 'plugins', child: Text('本地处理图片')),
+                                        const PopupMenuItem(value: 'category', child: Text('设置分类')),
+                                        PopupMenuItem(value: 'trash', child: Text(_trash ? '恢复' : '移入回收站')),
+                                        if (_trash) const PopupMenuItem(value: 'purge', child: Text('永久删除')),
+                                      ],
+                                    ),
+                                    IconButton(
+                                      tooltip: '取消选择',
+                                      onPressed: () => setState(_selected.clear),
+                                      icon: const Icon(Icons.close),
+                                    ),
+                                  ] else ...[
+                                    Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: PopupMenuButton<String>(
+                                        tooltip: '筛选状态',
+                                        onSelected: (v) => _filter(
+                                          () => _status = v == 'all' ? null : TaskStatus.values.byName(v),
+                                        ),
+                                        itemBuilder: (_) => [
+                                          const PopupMenuItem(value: 'all', child: Text('全部状态')),
+                                          for (final entry in taskLabels.entries)
+                                            PopupMenuItem(value: entry.key.name, child: Text(entry.value)),
+                                        ],
+                                        child: SizedBox(
+                                          height: 44,
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                Icons.tune,
+                                                size: 18,
+                                                color: Theme.of(context).colorScheme.primary,
+                                              ),
+                                              const SizedBox(width: 6),
+                                              Text(
+                                                _status == null ? '全部状态' : taskLabels[_status]!,
+                                                style: Theme.of(context).textTheme.labelLarge,
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    if (!_trash) ...[
+                                      IconButton(
+                                        tooltip: '导入图片',
+                                        onPressed: _importImage,
+                                        icon: const Icon(Icons.add_photo_alternate_outlined),
+                                      ),
+                                      IconButton(
+                                        tooltip: '回收站',
+                                        icon: const Icon(Icons.delete_outline),
+                                        onPressed: () => Navigator.push(
+                                          context,
+                                          MaterialPageRoute<void>(
+                                            builder: (_) => GalleryPage(
+                                              store: widget.store,
+                                              reuse: widget.reuse,
+                                              retry: widget.retry,
+                                              resumeRemote: widget.resumeRemote,
+                                              cancel: widget.cancel,
+                                              trash: true,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ],
+                              ),
+                            ),
+                            if (_error != null)
+                              ListTile(
+                                title: Text(_error!),
+                                trailing: TextButton(onPressed: _reload, child: const Text('重试')),
+                              ),
+                          ],
+                        );
+                        return Column(
+                          children: [
+                            ConstrainedBox(
+                              constraints: BoxConstraints(maxHeight: constraints.maxHeight * .6),
+                              child: SingleChildScrollView(primary: false, child: filters),
+                            ),
+                            Expanded(child: _results(tasks, images, constraints.maxWidth)),
+                          ],
+                        );
+                      },
+                    ),
             ),
-            Expanded(child: _results(tasks, images, constraints.maxWidth)),
-          ]);
-        })),
-      ])),
+          ],
+        ),
+      ),
     );
   }
 
@@ -227,7 +657,7 @@ class _GalleryPageState extends State<GalleryPage> {
     final Widget results;
     if (!_pure) {
       final columns = _historyColumns(width);
-      final anchor = tasks.indexWhere((task) => task.id == _historyAnchorTask);
+      final anchor = _historyAnchorTask == null ? -1 : tasks.indexWhere((task) => task.id == _historyAnchorTask);
       final firstRow = anchor < 0 ? 0 : anchor ~/ columns;
       final rows = (tasks.length + columns - 1) ~/ columns;
       Widget row(int row) => Row(
@@ -242,6 +672,7 @@ class _GalleryPageState extends State<GalleryPage> {
         ],
       );
       results = CustomScrollView(
+        key: const PageStorageKey(_Layout.history),
         controller: _scroll,
         center: _historyCenter,
         anchor: firstRow == 0 ? 0 : _historyViewportAnchor,
@@ -275,11 +706,18 @@ class _GalleryPageState extends State<GalleryPage> {
         ],
       );
     } else {
+      final available = width - _scrollGutter;
+      final columns = _gridColumns(available);
+      final contentWidth = available - _gridPadding.horizontal;
+      if (_layout == _Layout.masonry && _masonry?.width != contentWidth) {
+        _masonry = MasonryLayout(images, contentWidth, columns, _gridGap);
+      }
       results = GridView.builder(
+        key: PageStorageKey(_layout),
         controller: _scroll,
         padding: _gridPadding,
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: _gridColumns(width - 32),
+        gridDelegate: _layout == _Layout.masonry ? _masonry! : SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
           crossAxisSpacing: _gridGap,
           mainAxisSpacing: _gridGap,
         ),
@@ -294,15 +732,15 @@ class _GalleryPageState extends State<GalleryPage> {
         thumbVisibility: true,
         interactive: true,
         scrollbarOrientation: ScrollbarOrientation.right,
-        thickness: 8,
+        thickness: 5,
         radius: const Radius.circular(4),
         minThumbLength: 48,
         crossAxisMargin: 4,
         mainAxisMargin: 4,
-        thumbColor: colors.onSurfaceVariant.withValues(alpha: .72),
+        thumbColor: colors.onSurfaceVariant.withValues(alpha: .44),
         child: Padding(
           // 将拖动热区放在列表外，避免列表和卡片抢走手指手势。
-          padding: const EdgeInsets.only(right: 32),
+          padding: const EdgeInsets.only(right: _scrollGutter),
           child: SizedBox.expand(
             key: _resultsViewport,
             child: RefreshIndicator(onRefresh: _reload, child: results),
@@ -321,7 +759,7 @@ class _GalleryPageState extends State<GalleryPage> {
     await openOutputPreview(
       context,
       widget.store,
-      outputs: generatedOutputs(_visible),
+      outputs: _images,
       initial: output,
       heroScope: _heroScope,
       prepareReturn: _prepareReturn,
@@ -357,11 +795,14 @@ class _GalleryPageState extends State<GalleryPage> {
     final scroll = _scroll.position;
     if (_returnThumbnail.currentContext == null) {
       if (_pure) {
-        final images = generatedOutputs(tasks);
+        final images = _images;
         final index = images.indexWhere((item) => item.position == position);
         final columns = _gridColumns(viewport.size.width);
         final stride = (viewport.size.width - _gridPadding.horizontal + _gridGap) / columns;
-        final offset = _gridPadding.top + (index ~/ columns) * stride;
+        if (index < 0) return;
+        final offset = _gridPadding.top + (_layout == _Layout.masonry
+            ? _masonry!.getGeometryForChildIndex(index).scrollOffset
+            : (index ~/ columns) * stride);
         scroll.jumpTo((offset - scroll.viewportDimension * .25)
             .clamp(scroll.minScrollExtent, scroll.maxScrollExtent));
       } else {
@@ -422,6 +863,11 @@ class _GalleryPageState extends State<GalleryPage> {
           )),
         )),
       ),
+      if (_pure) (
+        icon: task.favorite ? Icons.favorite : Icons.favorite_border,
+        label: task.favorite ? '取消收藏' : '收藏',
+        run: () => widget.store.updateTask(task.id, {'favorite': task.favorite ? 0 : 1}),
+      ),
       (
         icon: Icons.info_outline,
         label: '查看任务详情',
@@ -441,14 +887,16 @@ class _GalleryPageState extends State<GalleryPage> {
       onTap: () => _selected.isNotEmpty
           ? _toggleTaskSelection(output.task.id)
           : _openOutput(output),
-      onLongPress: () => _imageActions(anchor, output),
+      onLongPress: () => _pure || _selected.isNotEmpty
+          ? _toggleTaskSelection(output.task.id)
+          : _imageActions(anchor, output),
       onSecondaryTap: () => _imageActions(anchor, output),
       child: outputHero(
         key: _returnPosition == output.position ? _returnThumbnail : null,
         scope: _heroScope,
         output: output,
         store: widget.store,
-        child: previewThumbnail(widget.store, output.asset),
+        child: previewThumbnail(widget.store, output.asset, fit: _pure ? BoxFit.cover : BoxFit.contain),
       ),
     ),
   );
@@ -461,60 +909,260 @@ class _GalleryPageState extends State<GalleryPage> {
     return (task: task, asset: task.outputs[index], index: index);
   }
 
+  Widget _overlayIcon(IconData icon) => DecoratedBox(
+    decoration: const ShapeDecoration(shape: CircleBorder(), color: Colors.black45),
+    child: Padding(
+      padding: const EdgeInsets.all(5),
+      child: Icon(icon, color: Colors.white, size: 18),
+    ),
+  );
+
   Widget _card(StudioTask task, {GeneratedOutput? gridOutput}) {
     final selected = _selected.contains(task.id);
-    final active = task.status == TaskStatus.running || task.status == TaskStatus.queued;
+    final active = isActiveTask(task);
     void toggle() => _toggleTaskSelection(task.id);
     final output = gridOutput ?? _historyOutput(task);
-    final preview = BackgroundTasks.previews[task.id];
     final image = output != null
         ? _thumbnail(output)
-        : preview != null && active
-        ? Image.memory(preview, fit: BoxFit.contain, gaplessPlayback: true, errorBuilder: (_, _, _) => const Icon(Icons.image_outlined))
-        : Icon(active ? Icons.hourglass_top : Icons.image_outlined, color: Theme.of(context).colorScheme.outline);
-    final favorite = IconButton(tooltip: task.favorite ? '取消收藏' : '收藏', onPressed: () => _act(() => widget.store.updateTask(task.id, {'favorite': task.favorite ? 0 : 1})), icon: Icon(task.favorite ? Icons.favorite : Icons.favorite_border, size: 20));
-    return Card(key: ValueKey('task-${task.id}-${gridOutput?.index ?? 'card'}'), clipBehavior: Clip.antiAlias, color: selected ? Theme.of(context).colorScheme.secondaryContainer : null, child: InkWell(
-      onLongPress: gridOutput == null ? toggle : null,
-      onTap: gridOutput == null ? () { if (_selected.isNotEmpty) { toggle(); } else { _detail(task.id); } } : null,
-      child: gridOutput != null ? Stack(fit: StackFit.expand, children: [image, Positioned(top: 0, right: 0, child: favorite), if (selected) const Positioned(top: 8, left: 8, child: IgnorePointer(child: Icon(Icons.check_circle)))]) : Column(children: [
-        Padding(padding: const EdgeInsets.all(12), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          SizedBox(width: 100, height: 112, child: Stack(children: [
-            Positioned.fill(child: Container(decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerLow, borderRadius: BorderRadius.circular(10)), clipBehavior: Clip.antiAlias, child: image)),
-            Positioned(top: 0, left: 0, child: favorite),
-            Positioned(top: 0, right: 0, child: IconButton(tooltip: selected ? '取消选择任务' : '选择任务', onPressed: toggle, icon: Icon(selected ? Icons.check_circle : Icons.radio_button_unchecked, size: 20))),
-            if (task.outputs.length > 1) Positioned(bottom: 4, right: 4, child: IgnorePointer(child: Container(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2), decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(6)), child: Text(output!.index == 0 ? '${task.outputs.length} 张' : '${output.index + 1}/${task.outputs.length}', style: const TextStyle(color: Colors.white, fontSize: 11))))),
-          ])),
-          const SizedBox(width: 12),
-          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(task.input.prompt.isEmpty ? '图片编辑' : task.input.prompt, maxLines: 2, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.titleSmall),
-            const SizedBox(height: 8),
-            Text('${taskLabels[task.status]} · ${task.input.provider.name}', maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
-            const SizedBox(height: 4),
-            Text('${task.input.params.size} · ${task.input.params.quality} · ${task.input.params.format.toUpperCase()}', maxLines: 1, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
-            const SizedBox(height: 4),
-            Text('${task.createdAt.toLocal()}'.split('.').first, style: Theme.of(context).textTheme.labelSmall),
-          ])),
-        ])),
-        if (task.error != null) Padding(padding: const EdgeInsets.fromLTRB(12, 0, 12, 4), child: ErrorDetails(message: task.error!)),
-        if (active) const LinearProgressIndicator(minHeight: 2),
-        Padding(padding: const EdgeInsets.fromLTRB(8, 0, 4, 4), child: Wrap(alignment: WrapAlignment.end, crossAxisAlignment: WrapCrossAlignment.center, spacing: 2, children: [
-          if (!_trash) IconButton(tooltip: '复用配置', onPressed: () => widget.reuse(task.input), icon: const Icon(Icons.reply, size: 20)),
-          if (!_trash && output != null) IconButton(tooltip: '编辑输出', onPressed: () => _editGalleryOutput(output), icon: const Icon(Icons.edit_outlined, size: 20)),
-          if (!_trash && active) IconButton(tooltip: '停止生成', onPressed: () => _act(() => widget.cancel(task.id)), icon: const Icon(Icons.stop_circle_outlined, size: 20)),
-          if (!_trash && !active) IconButton(tooltip: '重试生成', onPressed: () => _retryTask(task), icon: const Icon(Icons.refresh, size: 20)),
-          if (!active) IconButton(tooltip: _trash ? '恢复记录' : '移入回收站', onPressed: () => _taskAction(task, 'trash'), icon: Icon(_trash ? Icons.restore : Icons.delete_outline, size: 20)),
-          if (_trash && !active) IconButton(tooltip: '永久删除', onPressed: () => _purge([task.id]), icon: const Icon(Icons.close, size: 20)),
-          PopupMenuButton<String>(tooltip: '任务操作', onSelected: (value) => _taskAction(task, value), itemBuilder: (_) => [
-            const PopupMenuItem(value: 'detail', child: Text('查看详情')),
-            if (!_trash) const PopupMenuItem(value: 'category', child: Text('设置分类')),
-          ]),
-        ])),
-      ]),
-    ));
+        : active
+        ? _TaskPreview(key: ValueKey(task.id), id: task.id)
+        : Icon(Icons.image_outlined, color: Theme.of(context).colorScheme.outline);
+    if (gridOutput != null) {
+      return Card(
+        key: ValueKey('task-${task.id}-${gridOutput.index}'),
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: selected
+              ? BorderSide(color: Theme.of(context).colorScheme.primary, width: 3)
+              : BorderSide.none,
+        ),
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            image,
+            if (_selected.isNotEmpty)
+              Positioned(
+                top: 0,
+                left: 0,
+                child: IconButton(
+                  tooltip: selected ? '取消选择任务' : '选择任务',
+                  onPressed: toggle,
+                  icon: Icon(
+                    selected ? Icons.check_circle : Icons.radio_button_unchecked,
+                    color: Colors.white,
+                    shadows: const [Shadow(blurRadius: 5)],
+                  ),
+                ),
+              )
+            else ...[
+              if (task.favorite)
+                const Positioned(
+                  top: 10,
+                  left: 10,
+                  child: IgnorePointer(
+                    child: Icon(
+                      Icons.favorite,
+                      size: 20,
+                      color: Colors.white,
+                      shadows: [Shadow(blurRadius: 6)],
+                    ),
+                  ),
+                ),
+              Positioned(
+                bottom: 0,
+                right: 0,
+                child: Builder(
+                  builder: (anchor) => IconButton(
+                    tooltip: '图片操作',
+                    onPressed: () => _imageActions(anchor, gridOutput),
+                    icon: _overlayIcon(Icons.more_horiz),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+    final favorite = IconButton(
+      tooltip: task.favorite ? '取消收藏' : '收藏',
+      onPressed: () => _act(() => widget.store.updateTask(task.id, {'favorite': task.favorite ? 0 : 1})),
+      icon: _overlayIcon(task.favorite ? Icons.favorite : Icons.favorite_border),
+    );
+    return Card(
+      key: ValueKey('task-${task.id}-card'),
+      clipBehavior: Clip.antiAlias,
+      color: selected ? Theme.of(context).colorScheme.secondaryContainer : null,
+      child: InkWell(
+        onLongPress: toggle,
+        onTap: () {
+          if (_selected.isNotEmpty) {
+            toggle();
+          } else {
+            _detail(task.id);
+          }
+        },
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 100,
+                    height: 112,
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: Theme.of(context).colorScheme.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: image,
+                          ),
+                        ),
+                        Positioned(top: 0, left: 0, child: favorite),
+                        Positioned(
+                          top: 0,
+                          right: 0,
+                          child: IconButton(
+                            tooltip: selected ? '取消选择任务' : '选择任务',
+                            onPressed: toggle,
+                            icon: _overlayIcon(selected ? Icons.check_circle : Icons.radio_button_unchecked),
+                          ),
+                        ),
+                        if (task.outputs.length > 1)
+                          Positioned(
+                            bottom: 4,
+                            right: 4,
+                            child: IgnorePointer(
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: Colors.black54,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  output!.index == 0
+                                      ? '${task.outputs.length} 张'
+                                      : '${output.index + 1}/${task.outputs.length}',
+                                  style: const TextStyle(color: Colors.white, fontSize: 11),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          task.input.prompt.isEmpty ? '图片编辑' : task.input.prompt,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '${taskLabels[task.status]} · ${task.input.provider.name}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${task.input.params.size} · ${task.input.params.quality} · ${task.input.params.format.toUpperCase()}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${task.createdAt.toLocal()}'.split('.').first,
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (task.error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+                child: ErrorDetails(message: task.error!),
+              ),
+            if (active) const LinearProgressIndicator(minHeight: 2),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 4, 4),
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 2,
+                children: [
+                  if (!_trash)
+                    IconButton(
+                      tooltip: '复用配置',
+                      onPressed: () => widget.reuse(task.input),
+                      icon: const Icon(Icons.reply, size: 20),
+                    ),
+                  if (!_trash && output != null)
+                    IconButton(
+                      tooltip: '编辑输出',
+                      onPressed: () => _editGalleryOutput(output),
+                      icon: const Icon(Icons.edit_outlined, size: 20),
+                    ),
+                  if (!_trash && active)
+                    IconButton(
+                      tooltip: '停止生成',
+                      onPressed: () => _act(() => widget.cancel(task.id)),
+                      icon: const Icon(Icons.stop_circle_outlined, size: 20),
+                    ),
+                  if (!_trash && !active)
+                    IconButton(
+                      tooltip: '重试生成',
+                      onPressed: () => _retryTask(task),
+                      icon: const Icon(Icons.refresh, size: 20),
+                    ),
+                  if (!active)
+                    IconButton(
+                      tooltip: _trash ? '恢复记录' : '移入回收站',
+                      onPressed: () => _taskAction(task, 'trash'),
+                      icon: Icon(_trash ? Icons.restore : Icons.delete_outline, size: 20),
+                    ),
+                  if (_trash && !active)
+                    IconButton(
+                      tooltip: '永久删除',
+                      onPressed: () => _purge([task.id]),
+                      icon: const Icon(Icons.close, size: 20),
+                    ),
+                  PopupMenuButton<String>(
+                    tooltip: '任务操作',
+                    onSelected: (value) => _taskAction(task, value),
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: 'detail', child: Text('查看详情')),
+                      if (!_trash) const PopupMenuItem(value: 'category', child: Text('设置分类')),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _retryTask(StudioTask task) async {
-    final confirm = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('重新生成？'), content: const Text('会重新调用供应商并可能再次计费，已有图片会保留。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('重新生成'))]));
+    final confirm = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('重新生成？'), content: const Text('重新请求供应商可能再次计费，已有图片会保留。如需继续查询远端结果或重新下载，请先查看详情。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('重新生成'))]));
     if (confirm == true) await _act(() => widget.retry(task.id));
   }
   Future<void> _editGalleryOutput(GeneratedOutput output) async {
@@ -525,7 +1173,9 @@ class _GalleryPageState extends State<GalleryPage> {
     if (action == 'detail') { await _detail(task.id); return; }
     if (action == 'category') { setState(() { _selected.clear(); _selected.add(task.id); }); await _moveCategory(); return; }
     if (action == 'purge') { await _purge([task.id]); return; }
-    await _act(() => widget.store.updateTask(task.id, {'deleted_at': _trash ? null : DateTime.now().toUtc().toIso8601String()}));
+    await _act(() => _trash
+        ? widget.store.updateTask(task.id, {'deleted_at': null})
+        : _moveToTrash(context, widget.store, {task.id}));
   }
   Future<void> _batchAction(String action) async {
     if (action == 'share') { await _shareSelected(); return; }
@@ -533,32 +1183,46 @@ class _GalleryPageState extends State<GalleryPage> {
     if (action == 'category') { await _moveCategory(); return; }
     if (action == 'trash') { await _batchTrash(!_trash); return; }
     if (action == 'purge') { await _purge(_selected.toList()); return; }
-    await _act(() async { for (final id in _selected.toList()) { await widget.store.updateTask(id, {'favorite': action == 'favorite' ? 1 : 0}); } });
+    await _batchUpdate({'favorite': action == 'favorite' ? 1 : 0}, clear: false);
   }
   Future<void> _purge(List<String> ids) async {
     final confirmed = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('永久删除？'), content: Text('将永久删除 ${ids.length} 个任务及不再引用的图片，此操作不可撤销。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('永久删除'))]));
-    if (confirmed != true) return;
-    await _act(() async { for (final id in ids) { await widget.store.purgeTask(id); } if (mounted) setState(_selected.clear); });
+    if (confirmed != true || !mounted) return;
+    final selected = ids.toSet();
+    await _batchWrite(selected, () => widget.store.purgeTasks(selected));
   }
-  Future<void> _batchTrash(bool trash) async {
+
+  Future<void> _batchTrash(bool trash) {
+    if (!trash) return _batchUpdate({'deleted_at': null});
     final ids = Set.of(_selected);
-    await _act(() async {
-      for (final id in ids) {
-        final task = _tasks.firstWhere((t) => t.id == id);
-        if (task.status == TaskStatus.running || task.status == TaskStatus.queued) throw StateError('请先停止任务');
-        await widget.store.updateTask(id, {'deleted_at': trash ? DateTime.now().toUtc().toIso8601String() : null});
-      }
-      if (mounted) setState(_selected.clear);
-    });
+    return _batchWrite(ids, () => _moveToTrash(context, widget.store, ids));
   }
+
+  Future<void> _batchUpdate(Map<String, Object?> changes, {bool clear = true}) {
+    final ids = Set.of(_selected);
+    return _batchWrite(ids, () => widget.store.updateTasks(ids, changes), clear: clear);
+  }
+
+  Future<void> _batchWrite(Set<String> ids, Future<void> Function() write, {bool clear = true}) async {
+    if (_batchBusy || ids.isEmpty) return;
+    setState(() => _batchBusy = true);
+    try {
+      await _act(() async {
+        await write();
+        if (mounted && clear) setState(() => _selected.removeAll(ids));
+      });
+    } finally {
+      if (mounted) setState(() => _batchBusy = false);
+    }
+  }
+
   Future<void> _moveCategory() async {
     final category = await showModalBottomSheet<String>(context: context, showDragHandle: true, builder: (context) => SafeArea(child: ListView(shrinkWrap: true, children: [ListTile(title: const Text('不分类'), onTap: () => Navigator.pop(context, '')), for (final c in _categories) ListTile(title: Text(c['name'] as String), onTap: () => Navigator.pop(context, c['id'] as String))])));
-    if (category == null) return;
-    await _act(() async { for (final id in _selected.toList()) { await widget.store.updateTask(id, {'category_id': category.isEmpty ? null : category}); } });
-    if (mounted) setState(_selected.clear);
+    if (category == null || !mounted) return;
+    await _batchUpdate({'category_id': category.isEmpty ? null : category});
   }
   Future<void> _detail(String id, {String? assetId, int? outputIndex}) async {
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TaskDetailPage(store: widget.store, taskId: id, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel, initialAssetId: assetId, initialOutputIndex: outputIndex, browseTasks: () => _visible)));
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => TaskDetailPage(store: widget.store, taskId: id, reuse: widget.reuse, retry: widget.retry, resumeRemote: widget.resumeRemote, cancel: widget.cancel, initialAssetId: assetId, initialOutputIndex: outputIndex, browseTasks: () => widget.tasksOpen ? _tasks.where((t) => t.deletedAt == null).toList() : _visible)));
   }
 }
 class TaskDetailPage extends StatefulWidget {
@@ -590,9 +1254,14 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
   PageController? _pagerController;
   PageController get _pager => _pagerController ??= PageController(initialPage: _index + (_task!.outputs.length > 1 ? 1 : 0));
   @override
-  void initState() { super.initState(); widget.store.addListener(_load); unawaited(_load()); }
+  void initState() { super.initState(); widget.store.addListener(_storeChanged); unawaited(_load()); }
   @override
-  void dispose() { widget.store.removeListener(_load); _pagerController?.dispose(); super.dispose(); }
+  void dispose() { widget.store.removeListener(_storeChanged); _pagerController?.dispose(); super.dispose(); }
+  void _storeChanged() {
+    final ids = widget.store.changedTaskIds;
+    if (ids == null || ids.contains(_taskId)) unawaited(_load());
+  }
+
   Future<void> _load({OutputPosition? landing}) async {
     final revision = ++_loadRevision;
     try {
@@ -712,10 +1381,10 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
   Widget build(BuildContext context) {
     final task = _task;
     if (task == null) return Scaffold(appBar: AppBar(title: const Text('作品详情')), body: Center(child: Text(_error ?? '正在读取…')));
-    final active = [TaskStatus.queued, TaskStatus.running].contains(task.status);
+    final active = isActiveTask(task);
     final info = <Widget>[
       if (active) const LinearProgressIndicator(),
-      if (active && BackgroundTasks.previews[task.id] != null) ...[const SizedBox(height: 12), Image.memory(BackgroundTasks.previews[task.id]!, fit: BoxFit.contain, height: 280, gaplessPlayback: true, errorBuilder: (_, _, _) => const Text('正在生成预览…')), const Text('临时预览 · 最终图片生成后自动保存')],
+      if (active) _TaskPreview(key: ValueKey(task.id), id: task.id, detail: true),
       SelectableText(task.input.prompt, style: Theme.of(context).textTheme.titleMedium),
       const SizedBox(height: 12),
       Text('${task.input.provider.name} · ${task.input.params.size} · ${task.input.params.quality} · ${task.input.params.format}'),
@@ -732,8 +1401,8 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
         }, icon: const Icon(Icons.refresh), label: const Text('原位重试')),
         if (!active) OutlinedButton.icon(onPressed: () => _action(() async { final count = await retrySavedDownloads(widget.store, task.id); if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(count == 0 ? '没有待下载的结果' : '已恢复 $count 张图片'))); }), icon: const Icon(Icons.cloud_download_outlined), label: const Text('重新下载已有结果')),
         OutlinedButton.icon(onPressed: () { widget.reuse(task.input); Navigator.pop(context); }, icon: const Icon(Icons.tune), label: const Text('复用参数')),
-        if (!active) OutlinedButton.icon(onPressed: () => _action(() => widget.store.updateTask(task.id, {'deleted_at': task.deletedAt == null ? DateTime.now().toUtc().toIso8601String() : null})), icon: Icon(task.deletedAt == null ? Icons.delete_outline : Icons.restore), label: Text(task.deletedAt == null ? '移入回收站' : '恢复')),
-        if (task.deletedAt != null && !active) TextButton(onPressed: () async { final confirmed = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('彻底删除此任务？'), content: const Text('此操作不可撤销。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('彻底删除'))])); if (confirmed == true) { await _action(() => widget.store.purgeTask(task.id)); if (context.mounted) Navigator.pop(context); } }, child: const Text('彻底删除')),
+        if (!active) OutlinedButton.icon(onPressed: () => _action(() => task.deletedAt == null ? _moveToTrash(context, widget.store, {task.id}) : widget.store.updateTask(task.id, {'deleted_at': null})), icon: Icon(task.deletedAt == null ? Icons.delete_outline : Icons.restore), label: Text(task.deletedAt == null ? '移入回收站' : '恢复')),
+        if (task.deletedAt != null && !active) TextButton(onPressed: () async { final confirmed = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('彻底删除此任务？'), content: const Text('此操作不可撤销。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('彻底删除'))])); if (confirmed == true) await _action(() async { await widget.store.purgeTask(task.id); if (context.mounted) Navigator.pop(context); }); }, child: const Text('彻底删除')),
       ]),
     ];
     final more = <Widget>[
@@ -821,5 +1490,65 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
     final result = await Navigator.push<ImageEditResult>(context, MaterialPageRoute(builder: (_) => ImageEditorPage(store: widget.store, source: output.asset)));
     if (result == null || !mounted) return;
     _reuseOutput(output, edit: result);
+  }
+}
+
+class _TaskPreview extends StatefulWidget {
+  const _TaskPreview({super.key, required this.id, this.detail = false});
+
+  final String id;
+  final bool detail;
+
+  @override
+  State<_TaskPreview> createState() => _TaskPreviewState();
+}
+
+class _TaskPreviewState extends State<_TaskPreview> {
+  late final StreamSubscription<String> _changes;
+
+  @override
+  void initState() {
+    super.initState();
+    _changes = BackgroundTasks.previewChanges.listen((id) {
+      if (id == widget.id) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _changes.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = BackgroundTasks.previews[widget.id];
+    if (bytes == null) {
+      return widget.detail
+          ? const SizedBox.shrink()
+          : Icon(Icons.hourglass_top, color: Theme.of(context).colorScheme.outline);
+    }
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    final image = Image(
+      image: ResizeImage(
+        MemoryImage(bytes),
+        width: (ratio * (widget.detail ? 480 : 100)).ceil(),
+        height: (ratio * (widget.detail ? 280 : 112)).ceil(),
+        policy: ResizeImagePolicy.fit,
+      ),
+      fit: BoxFit.contain,
+      gaplessPlayback: true,
+      height: widget.detail ? 280 : null,
+      errorBuilder: (_, _, _) => widget.detail
+          ? const Text('正在生成预览…')
+          : const Icon(Icons.image_outlined),
+    );
+    return widget.detail
+        ? Column(children: [
+            const SizedBox(height: 12),
+            image,
+            const Text('临时预览 · 最终图片生成后自动保存'),
+          ])
+        : image;
   }
 }

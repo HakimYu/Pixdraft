@@ -20,8 +20,22 @@ extension GeneratedOutputPosition on GeneratedOutput {
       (taskId: task.id, assetId: asset.id, index: index);
 }
 
-Widget previewThumbnail(StudioStore store, ImageAsset asset) =>
-    StudioImage(store: store, asset: asset, cacheWidth: 640);
+Widget previewThumbnail(StudioStore store, ImageAsset asset, {BoxFit fit = BoxFit.contain}) => LayoutBuilder(
+  builder: (context, constraints) {
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    // 相近尺寸共用缓存，限制极端宽高比素材的另一边，灯箱仍用原图。
+    int bucket(double size) => size.isFinite
+        ? ((size * ratio / 64).ceil() * 64).clamp(64, 1280)
+        : 1280;
+    return StudioImage(
+      store: store,
+      asset: asset,
+      fit: fit,
+      cacheWidth: bucket(constraints.maxWidth),
+      cacheHeight: bucket(constraints.maxHeight),
+    );
+  },
+);
 
 Widget outputHero({
   Key? key,
@@ -180,18 +194,26 @@ class _ImageViewerState extends State<_ImageViewer> {
     final route = ModalRoute.of(context)!;
     final navigator = Navigator.of(context);
     final generated = widget.generated;
-    if (generated != null) {
-      setState(() => _closing = true);
-      // 停在当前显示的那一页，再让底层准备同一位置的缩略图。
-      _pager.jumpToPage(_index);
-      await Future.wait([
-        generated.prepareReturn(generated.outputs[_index]),
-        if (_activeZoom.currentState case final zoom?) zoom.fitForReturn(),
-      ]);
+    setState(() => _closing = true);
+    try {
+      if (generated != null) {
+        try {
+          // 底层列表可能已删除或重排目标。落点失效也必须能退出灯箱。
+          _pager.jumpToPage(_index);
+          await Future.wait([
+            generated.prepareReturn(generated.outputs[_index]),
+            if (_activeZoom.currentState case final zoom?) zoom.fitForReturn(),
+          ]);
+        } catch (error) {
+          debugPrint('预览返回定位失败：$error');
+        }
+      }
       if (!mounted || !route.isCurrent) return;
+      navigator.pop();
+      await route.completed;
+    } finally {
+      if (mounted && route.isActive) setState(() => _closing = false);
     }
-    navigator.pop();
-    await route.completed;
   }
 
   Future<void> _actions(int index) async {

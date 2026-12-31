@@ -11,6 +11,7 @@ import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/models/models.dart';
 import 'package:image_gen/platform/background_tasks.dart';
 import 'package:image_gen/platform/background_worker.dart';
+import 'package:image_gen/plugins/plugin_manager.dart' show pluginIndexKey;
 import 'package:image_gen/tasks/task_runner.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -18,6 +19,30 @@ class _Store extends StudioStore {
   _Store(super.db, super.root);
   Completer<String?>? keyGate;
   int keyReads = 0;
+  Completer<void>? pluginGate;
+  final preparing = Completer<void>();
+  @override
+  Future<Map<String, dynamic>?> setting(String key) async {
+    if (key == pluginIndexKey && pluginGate != null) {
+      preparing.complete();
+      await pluginGate!.future;
+    }
+    return super.setting(key);
+  }
+
+  Completer<void>? queueGate;
+  int queueReads = 0;
+  final firstQueueRead = Completer<void>();
+
+  @override
+  Future<List<StudioTask>> queuedTasks() async {
+    queueReads++;
+    if (queueGate != null) await queueGate!.future;
+    final tasks = await super.queuedTasks();
+    if (!firstQueueRead.isCompleted) firstQueueRead.complete();
+    return tasks;
+  }
+
   @override
   Future<String?> apiKey(String id, {String? baseUrl}) async {
     keyReads++;
@@ -173,6 +198,49 @@ void main() {
     expect(client.calls, ['a']);
   });
 
+  test('旧轮被取消后尚未退出，同 ID 重试合并唤醒且不等其他任务', () async {
+    store.keyGate = Completer<String?>();
+    await enqueue('a');
+    final first = runner.drain();
+    await _until(() => store.keyReads == 1);
+    await runner.cancel('a');
+    await store.retryTask('a');
+    await enqueue('b');
+    final scheduled = Completer<void>();
+    final retry = runner.drain(onScheduled: scheduled.complete);
+    await scheduled.future;
+    final repeated = runner.drain();
+    await _until(() => store.keyReads == 2);
+    store.keyGate!.complete('test-key');
+    await Future.wait([client.waitFor('a'), client.waitFor('b')]);
+    client.events['a']!.add(GenerationEvent('image', bytes: image));
+    await client.events['a']!.close();
+    await first;
+    expect((await store.task('a'))!.attempt, 2);
+    expect((await store.task('a'))!.status, TaskStatus.done);
+    expect(runner.activeTaskIds, {'b'});
+    await client.events['b']!.close();
+    await Future.wait([retry, repeated]);
+    expect(client.calls, unorderedEquals(['a', 'b']));
+  });
+
+  test('旧轮退出前再次取消排队重试，不会发起请求', () async {
+    store.keyGate = Completer<String?>();
+    await enqueue('a');
+    final first = runner.drain();
+    await _until(() => store.keyReads == 1);
+    await runner.cancel('a');
+    await store.retryTask('a');
+    final scheduled = Completer<void>();
+    final retry = runner.drain(onScheduled: scheduled.complete);
+    await scheduled.future;
+    await runner.cancel('a');
+    store.keyGate!.complete('test-key');
+    await Future.wait([first, retry]);
+    expect(client.calls, isEmpty);
+    expect((await store.task('a'))!.status, TaskStatus.aborted);
+  });
+
   test('同时下载时取消一项不取消其它下载，失败地址保留供单独恢复', () async {
     final downloads = _Downloads();
     final dio = Dio()..httpClientAdapter = downloads;
@@ -202,6 +270,125 @@ void main() {
     expect(await store.setting('pending:b:1:0'), isNull);
     dio.close();
   });
+  test('服务恢复旧任务后即使没有新任务也按 ID 通知前台', () async {
+    FlutterForegroundTaskPlatform.instance = _Platform();
+    await BackgroundTasks.init();
+    await enqueue('old');
+    await store.startAttempt('old');
+    final handler = BackgroundTaskHandler.forTesting(store, runner);
+    final changed = BackgroundTasks.changes.first;
+    final running = handler.onStart(DateTime.now(), TaskStarter.developer);
+    expect(await changed.timeout(const Duration(seconds: 3)), 'old');
+    expect((await store.task('old'))!.status, TaskStatus.interrupted);
+    expect(client.calls, isEmpty);
+    await handler.onDestroy(DateTime.now(), false);
+    await running;
+  });
+
+  test('双任务预览按 ID 合并，只传二进制增量，取消与完成立即清除', () async {
+    FlutterForegroundTaskPlatform.instance = _Platform();
+    await BackgroundTasks.init();
+    final handler = BackgroundTaskHandler.forTesting(store, runner);
+    final changed = <String?>[];
+    final previews = <(String, int?)>[];
+    final messages = <Map>[];
+    final states = BackgroundTasks.changes.listen(changed.add);
+    final frames = BackgroundTasks.previewChanges.listen((id) {
+      previews.add((id, BackgroundTasks.previews[id]?.single));
+    });
+    void receive(Object data) {
+      if (data is Map) messages.add(data);
+    }
+    FlutterForegroundTask.addTaskDataCallback(receive);
+    addTearDown(() async {
+      FlutterForegroundTask.removeTaskDataCallback(receive);
+      await states.cancel();
+      await frames.cancel();
+    });
+    await enqueue('a');
+    await enqueue('b');
+    final running = handler.onStart(DateTime.now(), TaskStarter.developer);
+    await Future.wait([client.waitFor('a'), client.waitFor('b')]);
+    await _until(() => changed.length == 2);
+    changed.clear();
+    void preview(String id, int n) => client.events[id]!.add(
+      GenerationEvent('preview', bytes: Uint8List.fromList([n])),
+    );
+    preview('b', 42);
+    for (var i = 0; i < 40; i++) {
+      preview('a', i);
+    }
+    await _until(() => previews.contains(('a', 39)));
+    expect(previews.where((p) => p.$1 == 'a'), [('a', 0), ('a', 39)]);
+    expect(previews.where((p) => p.$1 == 'b'), [('b', 42)]);
+    expect(changed, isEmpty);
+    preview('a', 40);
+    await runner.cancel('a');
+    await _until(() => previews.contains(('a', null)));
+    expect(BackgroundTasks.previews.keys, ['b']);
+    preview('a', 41);
+    client.events['b']!.add(GenerationEvent('image', bytes: image));
+    await Future.wait(client.events.values.map((s) => s.close()));
+    await running;
+    expect(BackgroundTasks.previews, isEmpty);
+    expect(previews.lastWhere((p) => p.$1 == 'a'), ('a', null));
+    expect(previews.lastWhere((p) => p.$1 == 'b'), ('b', null));
+    expect(changed, containsAll(['a', 'b']));
+    expect(messages.any((m) => m.containsKey('previews')), isFalse);
+    for (final message in messages.where((m) => m['type'] == 'preview')) {
+      expect(message['bytes'], anyOf(isNull, isA<Uint8List>()));
+    }
+    await handler.onDestroy(DateTime.now(), false);
+  });
+
+  test('队列接管前不确认，等待网络时已确认，重复命令合并', () async {
+    final platform = _Platform();
+    FlutterForegroundTaskPlatform.instance = platform;
+    final flushing = Completer<void>();
+    final stop = Completer<void>();
+    final handler = BackgroundTaskHandler.forTesting(store, runner, finished: (_, _) async {
+      flushing.complete();
+      await stop.future;
+    });
+    await BackgroundTasks.init();
+    final acks = <String>[];
+    void receive(Object data) {
+      if (data is Map && data['ack'] is String) acks.add(data['ack'] as String);
+    }
+    FlutterForegroundTask.addTaskDataCallback(receive);
+    addTearDown(() => FlutterForegroundTask.removeTaskDataCallback(receive));
+    final starting = handler.onStart(DateTime.now(), TaskStarter.developer);
+    await store.firstQueueRead.future;
+    await pumpEventQueue();
+    store.pluginGate = Completer<void>();
+    store.queueGate = Completer<void>();
+    const command = {'command': 'drain', 'requestId': 'new'};
+    handler.onReceiveData(command);
+    handler.onReceiveData(command);
+    await store.preparing.future.timeout(const Duration(seconds: 2));
+    await starting;
+    expect(acks, isEmpty);
+    expect(platform.stops, 0);
+    await enqueue('a');
+    store.pluginGate!.complete();
+    await _until(() => store.queueReads == 2);
+    expect(acks, isEmpty);
+    store.queueGate!.complete();
+    await client.waitFor('a');
+    await _until(() => acks.isNotEmpty);
+    expect(acks, ['new']);
+    expect(store.queueReads, 2);
+    await client.events['a']!.close();
+    await flushing.future.timeout(const Duration(seconds: 5));
+    await enqueue('late');
+    handler.onReceiveData({'command': 'drain', 'requestId': 'late'});
+    stop.complete();
+    await _until(() => platform.stops == 1);
+    expect(acks, ['new']);
+    expect((await store.task('late'))!.status, TaskStatus.queued);
+    await handler.onDestroy(DateTime.now(), false);
+  });
+
   test('后台接收运行期间的新任务，通知计数变化且最后一个结束前不停服', () async {
     final platform = _Platform();
     FlutterForegroundTaskPlatform.instance = platform;

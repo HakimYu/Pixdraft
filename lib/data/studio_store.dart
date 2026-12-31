@@ -283,7 +283,7 @@ class StudioStore extends ChangeNotifier {
         'attempt': 0,
       });
     });
-    notifyListeners();
+    refresh(taskId: input.taskId);
   }
 
   Future<void> enqueue(GenerationInput input) async {
@@ -314,54 +314,83 @@ class StudioStore extends ChangeNotifier {
         }, conflictAlgorithm: ConflictAlgorithm.ignore);
       }
     });
-    notifyListeners();
+    refresh(taskId: input.taskId);
   }
 
   Future<List<StudioTask>> tasks() => _tasks();
 
-  Future<StudioTask?> task(String id) async => (await _tasks(id: id)).firstOrNull;
+  Future<StudioTask?> task(String id) async => (await _tasks(ids: [id])).firstOrNull;
 
   Future<List<StudioTask>> queuedTasks() => _tasks(queuedOnly: true);
 
-  Future<List<StudioTask>> _tasks({bool queuedOnly = false, String? id}) async {
-    return db.transaction((tx) async {
+  // 为旧版 SQLite 的 999 个绑定参数上限留出更新字段的空间。
+  static Iterable<List<String>> _chunks(Iterable<String> ids) sync* {
+    final list = ids.toList();
+    for (var i = 0; i < list.length; i += 400) {
+      yield list.sublist(i, (i + 400).clamp(0, list.length));
+    }
+  }
+
+  static String _bindings(List<String> ids) => List.filled(ids.length, '?').join(',');
+
+  Future<List<StudioTask>> tasksByIds(Set<String> ids) async {
+    if (ids.length == 1) return [?await task(ids.single)];
+    final result = <StudioTask>[];
+    for (final chunk in _chunks(ids)) {
+      result.addAll(await _tasks(ids: chunk));
+    }
+    return result;
+  }
+
+  Future<List<StudioTask>> _tasks({bool queuedOnly = false, List<String>? ids}) async {
+    final filter = ids == null ? null : 'IN (${_bindings(ids)})';
+    // 两次查询共享同一快照。不要在事务里解析 JSON 或构造业务对象。
+    final (rows, assets) = await db.transaction((tx) async {
       final rows = await tx.query(
         'tasks',
-        where: queuedOnly ? "status = 'queued' AND deleted_at IS NULL" : (id == null ? null : 'id = ?'),
-        whereArgs: id == null ? null : [id],
+        columns: const ['id', 'input', 'status', 'created_at', 'favorite', 'category_id', 'deleted_at', 'error', 'attempt'],
+        where: queuedOnly ? "status = 'queued' AND deleted_at IS NULL" : (filter == null ? null : 'id $filter'),
+        whereArgs: ids,
         orderBy: 'created_at DESC',
       );
-      final outputs = <String, List<ImageAsset>>{};
-      if (!queuedOnly && rows.isNotEmpty) {
-        for (final row in await tx.rawQuery(
-          "SELECT r.task_id, a.data FROM task_assets r JOIN assets a ON a.id = r.asset_id WHERE r.role = 'output'"
-          "${id == null ? '' : ' AND r.task_id = ?'} ORDER BY r.attempt, r.position",
-          id == null ? null : [id],
-        )) {
-          outputs
-              .putIfAbsent(row['task_id'] as String, () => [])
-              .add(ImageAsset.fromJson(decodeObject(row['data'] as String)));
-        }
-      }
-      return [
-        for (final row in rows)
-          StudioTask(
-            input: GenerationInput.fromJson(
-              decodeObject(row['input'] as String),
-            ),
-            status: TaskStatus.values.byName(row['status'] as String),
-            createdAt: DateTime.parse(row['created_at'] as String),
-            outputs: outputs[row['id']] ?? [],
-            favorite: row['favorite'] == 1,
-            categoryId: row['category_id'] as String?,
-            deletedAt: row['deleted_at'] == null
-                ? null
-                : DateTime.parse(row['deleted_at'] as String),
-            error: row['error'] as String?,
-            attempt: row['attempt'] as int,
-          ),
-      ];
+      final assets = queuedOnly || rows.isEmpty
+          ? const <Map<String, Object?>>[]
+          : await tx.rawQuery(
+              "SELECT r.task_id, a.data FROM task_assets r JOIN assets a ON a.id = r.asset_id WHERE r.role = 'output'"
+              "${filter == null ? '' : ' AND r.task_id $filter'} ORDER BY r.attempt, r.position",
+              ids,
+            );
+      return (rows, assets);
     });
+    final outputs = <String, List<ImageAsset>>{};
+    final tasks = <StudioTask>[];
+    final slice = Stopwatch()..start();
+    for (final row in assets) {
+      outputs.putIfAbsent(row['task_id'] as String, () => [])
+          .add(ImageAsset.fromJson(decodeObject(row['data'] as String)));
+      if (slice.elapsedMilliseconds >= 4) {
+        await Future<void>.delayed(Duration.zero);
+        slice.reset();
+      }
+    }
+    for (final row in rows) {
+      tasks.add(StudioTask(
+        input: GenerationInput.fromJson(decodeObject(row['input'] as String)),
+        status: TaskStatus.values.byName(row['status'] as String),
+        createdAt: DateTime.parse(row['created_at'] as String),
+        outputs: outputs[row['id']] ?? [],
+        favorite: row['favorite'] == 1,
+        categoryId: row['category_id'] as String?,
+        deletedAt: row['deleted_at'] == null ? null : DateTime.parse(row['deleted_at'] as String),
+        error: row['error'] as String?,
+        attempt: row['attempt'] as int,
+      ));
+      if (slice.elapsedMilliseconds >= 4) {
+        await Future<void>.delayed(Duration.zero);
+        slice.reset();
+      }
+    }
+    return tasks;
   }
 
   Future<int?> startAttempt(String id) async {
@@ -390,7 +419,7 @@ class StudioStore extends ChangeNotifier {
       });
       return number;
     });
-    if (attempt != null) notifyListeners();
+    if (attempt != null) refresh(taskId: id);
     return attempt;
   }
 
@@ -406,13 +435,14 @@ class StudioStore extends ChangeNotifier {
       where: 'id = ? AND status = ?',
       whereArgs: [id, from.name],
     );
-    if (changed > 0) notifyListeners();
+    if (changed > 0) refresh(taskId: id);
     return changed > 0;
   }
 
-  Future<void> recoverInterrupted() async {
-    await db.transaction((tx) async {
-      final tasks = await tx.query('tasks', where: "status = 'running'");
+  Future<Set<String>> recoverInterrupted() async {
+    final recovered = await db.transaction((tx) async {
+      final tasks = await tx.query('tasks', columns: ['id', 'attempt', 'deleted_at'],
+          where: "status = 'running'");
       for (final task in tasks) {
         final id = task['id'] as String;
         final attempt = task['attempt'] as int;
@@ -423,8 +453,10 @@ class StudioStore extends ChangeNotifier {
           'error': recoverable ? null : '应用执行已中断，供应商可能已接收并扣费，请先核对远端结果',
         }, where: 'id = ?', whereArgs: [id]);
       }
+      return {for (final task in tasks) task['id'] as String};
     });
-    notifyListeners();
+    if (recovered.isNotEmpty) refreshTasks(recovered);
+    return recovered;
   }
 
   Future<Map<int, String>> remoteCheckpoints(String id, int attempt) =>
@@ -466,7 +498,7 @@ class StudioStore extends ChangeNotifier {
       whereArgs: deleting ? [id, 'running', 'queued'] : [id],
     );
     if (deleting && changed == 0) throw StateError('请先停止任务');
-    notifyListeners();
+    refresh(taskId: id);
   }
 
   /// 固定本次预处理后实际送给供应商的输入；重试与进程恢复沿用它，草稿仍读原始 input。
@@ -574,7 +606,7 @@ class StudioStore extends ChangeNotifier {
         }),
       }, conflictAlgorithm: ConflictAlgorithm.replace);
     });
-    notifyListeners();
+    refresh(taskId: taskId);
     return taskId;
   }
 
@@ -670,7 +702,7 @@ class StudioStore extends ChangeNotifier {
       }, conflictAlgorithm: ConflictAlgorithm.ignore);
       return true;
     });
-    if (attached) notifyListeners();
+    if (attached) refresh(taskId: id);
     return attached;
   }
 
@@ -688,7 +720,7 @@ class StudioStore extends ChangeNotifier {
       'position': position,
       'attempt': attempt,
     }, conflictAlgorithm: ConflictAlgorithm.ignore);
-    notifyListeners();
+    refresh(taskId: id);
   }
 
   static const draftRevisionKey = 'internal:draft-revision';
@@ -706,6 +738,21 @@ class StudioStore extends ChangeNotifier {
           conflictAlgorithm: ConflictAlgorithm.replace);
     });
   }
+  // 页面重建时仍与之前的点击共用写入顺序。单次错误交给调用方，不阻塞后续选择。
+  Future<void> _galleryWrites = Future.value();
+
+  Future<void> saveGalleryLayout(String layout) {
+    final write = _galleryWrites.then((_) => saveSetting('gallery', {'layout': layout}));
+    _galleryWrites = write.catchError((Object _) {});
+    return write;
+  }
+
+  Future<String?> readGalleryLayout() async {
+    await _galleryWrites;
+    final layout = (await setting('gallery'))?['layout'];
+    return layout is String ? layout : null;
+  }
+
   Future<void> saveSetting(String key, Map<String, dynamic> value) async {
     await db.insert('settings', {
       'key': key,
@@ -762,22 +809,60 @@ class StudioStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> purgeTask(String id) async {
+  Future<void> purgeTask(String id) => purgeTasks({id});
+
+  Future<void> purgeTasks(Set<String> ids) => _editTasks(ids, null);
+
+  Future<void> updateTasks(Set<String> ids, Map<String, Object?> changes) {
+    const allowed = {'favorite', 'category_id', 'deleted_at'};
+    if (changes.isEmpty || !changes.keys.every(allowed.contains)) {
+      throw ArgumentError('不允许批量修改这些任务字段');
+    }
+    return _editTasks(ids, Map.unmodifiable(changes));
+  }
+
+  Future<void> _editTasks(Set<String> ids, Map<String, Object?>? changes) async {
+    if (ids.isEmpty) return;
+    final selected = Set<String>.unmodifiable(ids);
+    final chunks = _chunks(selected).toList();
+    final purge = changes == null;
+    final moving = purge || changes.containsKey('deleted_at');
     await db.transaction((tx) async {
-      final rows = await tx.query('tasks', columns: ['status', 'deleted_at'], where: 'id = ?', whereArgs: [id]);
-      if (rows.isEmpty) return;
-      if (rows.single['deleted_at'] == null || ['running', 'queued'].contains(rows.single['status'])) {
-        throw StateError('只能彻底删除回收站内已停止的任务');
+      final category = changes?['category_id'];
+      if (category != null && (await tx.query('categories', columns: ['id'],
+          where: 'id = ?', whereArgs: [category])).isEmpty) {
+        throw StateError('分类已删除，请重新选择');
       }
-      await tx.delete(
-        'tasks',
-        where: 'id = ? AND deleted_at IS NOT NULL AND status NOT IN (?, ?)',
-        whereArgs: [id, 'running', 'queued'],
-      );
-      await _prunePendingDownloads(tx);
+      // 所有分段校验完成后才写入，避免后面的活动任务导致前面已被移走。
+      for (final chunk in chunks) {
+        final counts = (await tx.rawQuery(
+          "SELECT COUNT(*) AS total, COUNT(deleted_at) AS trashed, "
+          "SUM(status IN ('running','queued')) AS active "
+          "FROM tasks WHERE id IN (${_bindings(chunk)})", chunk,
+        )).single;
+        if (counts['total'] != chunk.length) {
+          if (purge && selected.length == 1) return;
+          throw StateError('部分任务已不存在，请刷新后重试');
+        }
+        if (!moving) continue;
+        if (counts['active'] != 0) throw StateError('请先停止任务');
+        final needsTrash = purge || changes['deleted_at'] == null;
+        if (counts['trashed'] != (needsTrash ? chunk.length : 0)) {
+          throw StateError(purge ? '只能彻底删除回收站内已停止的任务' : '任务状态已变化，请刷新后重试');
+        }
+      }
+      for (final chunk in chunks) {
+        final where = 'id IN (${_bindings(chunk)})';
+        if (purge) {
+          await tx.delete('tasks', where: where, whereArgs: chunk);
+        } else {
+          await tx.update('tasks', changes, where: where, whereArgs: chunk);
+        }
+      }
+      if (purge) await _prunePendingDownloads(tx);
     });
     // 图片延迟清理，避免破坏草稿与仍引用源图的后续任务。
-    notifyListeners();
+    refreshTasks(selected);
   }
 
   Future<void> pruneOrphanAssets() async {
@@ -865,14 +950,32 @@ class StudioStore extends ChangeNotifier {
     final keys = await tx.query('settings', columns: ['key', 'value'], where: "key LIKE 'pending:%'");
     if (keys.isEmpty) return;
     final ids = {for (final row in await tx.query('tasks', columns: ['id'])) row['id']};
+    final stale = <String>[];
     for (final row in keys) {
       final pending = decodeObject(row['value'] as String);
-      if (!ids.contains(pending['taskId'])) {
-        await tx.delete('settings', where: 'key = ?', whereArgs: [row['key']]);
-      }
+      if (!ids.contains(pending['taskId'])) stale.add(row['key'] as String);
+    }
+    for (final chunk in _chunks(stale)) {
+      await tx.delete('settings', where: 'key IN (${_bindings(chunk)})', whereArgs: chunk);
     }
   }
-  void refresh() => notifyListeners();
+
+  // 仅在同步通知期间提供变更范围。恢复备份、切回前台等仍需完整刷新。
+  Set<String>? _changedTaskIds;
+  Set<String>? get changedTaskIds => _changedTaskIds;
+  String? get changedTaskId => _changedTaskIds?.singleOrNull;
+
+  void refresh({String? taskId}) => refreshTasks(taskId == null ? null : {taskId});
+
+  void refreshTasks(Set<String>? ids) {
+    final previous = _changedTaskIds;
+    _changedTaskIds = ids == null ? null : Set.unmodifiable(ids);
+    try {
+      notifyListeners();
+    } finally {
+      _changedTaskIds = previous;
+    }
+  }
 
   Future<void> resumeRemoteTask(String id) async {
     await db.transaction((tx) async {
@@ -883,7 +986,7 @@ class StudioStore extends ChangeNotifier {
       }
       await tx.update('tasks', {'status': 'queued', 'error': null}, where: 'id = ?', whereArgs: [id]);
     });
-    notifyListeners();
+    refresh(taskId: id);
   }
   Future<void> retryTask(String id) async {
     final rows = await db.query(
@@ -909,10 +1012,13 @@ class StudioStore extends ChangeNotifier {
       await tx.update('attempts', {'ended_at': DateTime.now().toUtc().toIso8601String()},
           where: 'task_id = ? AND ended_at IS NULL', whereArgs: [id]);
     });
-    notifyListeners();
+    refresh(taskId: id);
   }
 
-  Future<void> close() => db.close();
+  Future<void> close() async {
+    await _galleryWrites;
+    await db.close();
+  }
 }
 
 const _taskAssetsSchema = 'CREATE TABLE task_assets(task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, asset_id TEXT NOT NULL REFERENCES assets(id), role TEXT NOT NULL, position INTEGER NOT NULL, attempt INTEGER NOT NULL, PRIMARY KEY(task_id,asset_id,role,attempt,position))';

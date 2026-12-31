@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -90,11 +91,80 @@ Future<void> _pump(
     ),
   );
   await tester.pumpAndSettle();
-  if (expand) await tester.tap(find.byKey(const ValueKey('open-composer')));
+  if (expand) {
+    await tester.tap(find.byKey(const ValueKey('open-composer')));
+  } else {
+    final sheet = tester.widget<DraggableScrollableSheet>(find.byKey(const ValueKey('persistent-composer')));
+    sheet.controller!.jumpTo(.5);
+  }
   await tester.pumpAndSettle();
 }
 
 void main() {
+  testWidgets('任务中心与作品筛选独立，同一快照显示排队、预览、取消和重试', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 900);
+    addTearDown(tester.view.reset);
+    final store = _FakeStore();
+    StudioTask item(String id, TaskStatus status) => StudioTask(
+      input: GenerationInput(taskId: id, provider: _provider(), prompt: id,
+          params: const GenerationParams()),
+      status: status, createdAt: DateTime(2026),
+      error: status == TaskStatus.error ? '模型不可用' : null,
+    );
+    store.results = [item('海湾', TaskStatus.running), item('春雨', TaskStatus.queued),
+      item('长街', TaskStatus.error)];
+    final calls = <String>[];
+    Future<void> update(String id, TaskStatus status) async {
+      calls.add(id);
+      store.results[store.results.indexWhere((t) => t.id == id)] = item(id, status);
+      store.refresh(taskId: id);
+    }
+    Future<void> render() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+    }
+    await tester.pumpWidget(MaterialApp(home: CreatePage(
+      store: store, submit: (_) async {},
+      cancel: (id) => update(id, TaskStatus.aborted),
+      retry: (id) => update(id, TaskStatus.queued),
+      openSettings: () {}, openProviders: () {},
+    )));
+    await render();
+    await tester.enterText(find.widgetWithIcon(TextField, Icons.search), '长街');
+    await render();
+    expect(find.text('1 个任务'), findsOneWidget);
+    final entry = find.byTooltip('任务中心');
+    expect(tester.getCenter(entry).dy, lessThan(64));
+    expect(find.descendant(of: entry, matching: find.text('2')), findsOneWidget);
+    await tester.tap(entry);
+    await render();
+    expect(find.text('任务中心'), findsOneWidget);
+    expect(find.text('进行中 2'), findsOneWidget);
+    expect(find.text('生成中'), findsOneWidget);
+    expect(find.text('排队中'), findsOneWidget);
+    expect(find.text('模型不可用'), findsOneWidget);
+    await tester.tap(find.descendant(of: find.ancestor(of: find.text('春雨'), matching: find.byType(Card)),
+        matching: find.text('取消任务')));
+    await render();
+    expect(find.text('进行中 1'), findsOneWidget);
+    await tester.tap(find.text('需处理 1'));
+    await render();
+    await tester.tap(find.text('重试'));
+    await render();
+    expect(calls, ['春雨']);
+    await tester.tap(find.text('重新生成'));
+    await render();
+    expect(calls, ['春雨', '长街']);
+    expect(find.text('进行中 2'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await render();
+    expect(find.text('1 个任务'), findsOneWidget);
+    expect(find.textContaining('排队中'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('窄屏草稿跨断点保留，宽屏短窗口有常驻创作栏', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 800);
@@ -329,6 +399,8 @@ void main() {
     tester.view.viewInsets = const FakeViewPadding(bottom: 240);
     await tester.pumpAndSettle();
     expect(tester.widget<DraggableScrollableSheet>(find.byKey(const ValueKey('persistent-composer'))).controller!.size, closeTo(.94, .01));
+    expect(tester.getBottomRight(find.byTooltip('任务中心')).dy,
+        lessThanOrEqualTo(tester.getTopLeft(find.byKey(const ValueKey('open-composer'))).dy));
     expect(tester.getBottomRight(prompt).dy, lessThan(tester.getTopLeft(find.byKey(const ValueKey('submit-generation'))).dy));
     expect(tester.getBottomRight(prompt).dy, greaterThan(tester.getBottomRight(find.byKey(const ValueKey('open-composer'))).dy + 40));
     expect(tester.widget<TextField>(prompt).focusNode!.hasFocus, isTrue);
@@ -473,6 +545,71 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpAndSettle();
   });
+  testWidgets('提交中防重，回调完成即解锁，拖动打断收起后能再次提交', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 900);
+    addTearDown(tester.view.reset);
+    final store = _FakeStore(providers: [_provider()], keys: {'p1': 'test'});
+    final requests = <GenerationInput>[];
+    final gate = Completer<void>();
+    await _pump(tester, store: store, submit: (input) async {
+      requests.add(input);
+      await gate.future;
+    });
+    final prompt = find.byKey(const ValueKey('generation-prompt'));
+    final submit = find.byKey(const ValueKey('submit-generation'));
+    await tester.enterText(prompt, '第一轮');
+    await tester.pump();
+    final press = tester.widget<FilledButton>(submit).onPressed!;
+    press();
+    press();
+    await tester.pump();
+    expect(requests, hasLength(1));
+    expect(tester.widget<FilledButton>(submit).onPressed, isNull);
+    gate.complete();
+    await tester.pump();
+    expect(tester.widget<FilledButton>(submit).onPressed, isNotNull);
+    await tester.pump(); // 动画首帧建立时间原点。
+    await tester.pump(const Duration(milliseconds: 40));
+    final sheet = tester.widget<DraggableScrollableSheet>(find.byType(DraggableScrollableSheet));
+    expect(sheet.controller!.size, lessThan(.94));
+    await tester.drag(find.byKey(const ValueKey('open-composer')), const Offset(0, -350));
+    await tester.pumpAndSettle();
+    expect(store.settings['draft']!['prompt'], '第一轮');
+    await tester.enterText(prompt, '第二轮');
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(requests.map((input) => input.prompt), ['第一轮', '第二轮']);
+    expect(store.settings['draft']!['prompt'], '第二轮');
+  });
+
+  testWidgets('输入不重建历史，提交等待期间的新草稿不被收起或覆盖', (tester) async {
+    final store = _FakeStore(providers: [_provider()], keys: {'p1': 'test'});
+    final gate = Completer<void>();
+    final requests = <GenerationInput>[];
+    await _pump(tester, store: store, submit: (input) async {
+      requests.add(input);
+      await gate.future;
+    });
+    final prompt = find.byKey(const ValueKey('generation-prompt'));
+    await tester.enterText(prompt, '原稿');
+    await tester.pumpAndSettle();
+    final search = find.widgetWithText(TextField, '搜索提示词、参数、供应商、分类…', skipOffstage: false);
+    final original = tester.widget<TextField>(search);
+    await tester.enterText(prompt, '原稿二');
+    await tester.pump();
+    expect(tester.widget<TextField>(search), same(original));
+    await tester.tap(find.byKey(const ValueKey('submit-generation')));
+    await tester.pump();
+    await tester.enterText(prompt, '新草稿');
+    gate.complete();
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+    expect(requests.single.prompt, '原稿二');
+    expect(tester.widget<TextField>(prompt).controller!.text, '新草稿');
+    expect(store.settings['draft']!['prompt'], '新草稿');
+  });
+
   testWidgets('提交后面板收起常驻，历史显示进度且可以停止当前任务', (tester) async {
     final store = _FakeStore(providers: [_provider()], keys: {'p1': 'test'});
     late GenerationInput input;
@@ -480,11 +617,11 @@ void main() {
     await _pump(tester, store: store, submit: (value) async {
       input = value;
       store.results = [StudioTask(input: input, status: TaskStatus.running, createdAt: DateTime(2026))];
-      store.notifyListeners();
+      store.refresh(taskId: input.taskId);
     }, cancel: (id) async {
       cancelled = id;
       store.results = [StudioTask(input: input, status: TaskStatus.aborted, createdAt: DateTime(2026))];
-      store.notifyListeners();
+      store.refresh(taskId: input.taskId);
     });
     await tester.tap(find.byKey(const ValueKey('submit-generation')));
     await tester.pump();
@@ -508,14 +645,14 @@ void main() {
     await _pump(tester, store: store, submit: (value) async {
       input = value;
       store.results = [StudioTask(input: input, status: TaskStatus.error, error: '测试失败提示', createdAt: DateTime(2026))];
-      store.notifyListeners();
+      store.refresh(taskId: input.taskId);
     });
     await tester.tap(find.byKey(const ValueKey('submit-generation')));
     await tester.pumpAndSettle();
     expect(find.text('测试失败提示'), findsOneWidget);
     const asset = ImageAsset(id: 'result', path: 'assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png', mime: 'image/png', hash: 'test', bytes: 1, width: 100, height: 100);
     store.results = [StudioTask(input: input, status: TaskStatus.done, outputs: [asset], createdAt: DateTime(2026))];
-    store.notifyListeners();
+    store.refresh(taskId: input.taskId);
     await tester.pumpAndSettle();
     expect(find.text('测试失败提示'), findsNothing);
     await tester.tap(find.byType(Image));

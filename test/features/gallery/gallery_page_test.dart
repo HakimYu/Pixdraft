@@ -6,11 +6,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
+import 'package:image_gen/platform/background_tasks.dart';
 import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/features/editor/editor_export.dart';
 import 'package:image_gen/features/gallery/gallery_page.dart';
 import 'package:image_gen/features/gallery/image_preview.dart';
+import 'package:image_gen/features/gallery/masonry_layout.dart';
 import 'package:image_gen/models/models.dart';
+import 'package:image_gen/features/studio_image.dart';
 import 'package:sqflite/sqflite.dart';
 
 class _UnusedDatabase implements Database {
@@ -24,9 +28,27 @@ class _FakeStore extends StudioStore {
   final List<StudioTask> taskList;
 
   @override
-  Future<List<StudioTask>> tasks() async => List.of(taskList);
+  Future<List<StudioTask>> tasks() async {
+    fullReads++;
+    return List.of(taskList);
+  }
+
+  int fullReads = 0;
+  int groupedReads = 0;
+  bool failUpdate = false;
+  final reads = <String>[];
   @override
-  Future<StudioTask?> task(String id) async => taskList.where((task) => task.id == id).firstOrNull;
+  Future<StudioTask?> task(String id) async {
+    reads.add(id);
+    return taskList.where((task) => task.id == id).firstOrNull;
+  }
+
+  @override
+  Future<List<StudioTask>> tasksByIds(Set<String> ids) async {
+    if (ids.length == 1) return super.tasksByIds(ids);
+    groupedReads++;
+    return taskList.where((task) => ids.contains(task.id)).toList();
+  }
 
   @override
   Future<List<Map<String, Object?>>> categories() async => const [];
@@ -47,16 +69,72 @@ class _FakeStore extends StudioStore {
     return ImageAsset(id: 'saved', path: 'assets/${_hash('saved')}.png', mime: mime, hash: _hash('saved'), bytes: bytes.length);
   }
   @override
-  Future<void> updateTask(String id, Map<String, Object?> values) async {
+  Future<void> updateTask(String id, Map<String, Object?> values) => updateTasks({id}, values);
+
+  @override
+  Future<void> updateTasks(Set<String> ids, Map<String, Object?> values) async {
+    if (failUpdate) throw StateError('请先停止任务');
+    for (final id in ids) {
+      _update(id, values);
+    }
+    refreshTasks(ids);
+  }
+
+  void _update(String id, Map<String, Object?> values) {
     final index = taskList.indexWhere((task) => task.id == id);
     final task = taskList[index];
     taskList[index] = StudioTask(input: task.input, status: task.status, createdAt: task.createdAt, outputs: task.outputs, favorite: values.containsKey('favorite') ? values['favorite'] == 1 : task.favorite, categoryId: values.containsKey('category_id') ? values['category_id'] as String? : task.categoryId, deletedAt: values.containsKey('deleted_at') ? DateTime.tryParse(values['deleted_at'] as String? ?? '') : task.deletedAt);
-    notifyListeners();
   }
   @override
-  Future<void> purgeTask(String id) async {
-    taskList.removeWhere((task) => task.id == id);
-    notifyListeners();
+  Future<void> purgeTasks(Set<String> ids) async {
+    taskList.removeWhere((task) => ids.contains(task.id));
+    refreshTasks(ids);
+  }
+}
+
+class _SlowLayoutStore extends _FakeStore {
+  _SlowLayoutStore() : super([]);
+  final initialRead = Completer<Map<String, dynamic>?>();
+  final firstWrite = Completer<void>();
+  final writes = <String>[];
+  bool _firstRead = true;
+
+  @override
+  Future<Map<String, dynamic>?> setting(String key) {
+    if (key == 'gallery' && _firstRead) {
+      _firstRead = false;
+      return initialRead.future;
+    }
+    return super.setting(key);
+  }
+
+  @override
+  Future<void> saveSetting(String key, Map<String, dynamic> value) async {
+    writes.add(value['layout'] as String);
+    if (writes.length == 1) await firstWrite.future;
+    await super.saveSetting(key, value);
+  }
+}
+
+class _SvgStore extends _FakeStore {
+  _SvgStore() : super([]);
+  int readsOfAsset = 0;
+  @override
+  Future<Uint8List> readAsset(ImageAsset asset) async {
+    readsOfAsset++;
+    if (asset.id == 'fail' && readsOfAsset == 1) throw StateError('读取失败');
+    return Uint8List.fromList(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>'.codeUnits,
+    );
+  }
+}
+
+class _CountingParams extends GenerationParams {
+  int serializations = 0;
+  @override
+  Map<String, dynamic> toJson() {
+    serializations++;
+    return super.toJson();
   }
 }
 
@@ -82,6 +160,7 @@ ImageAsset _asset(String id) => ImageAsset(
 StudioTask _task(
   String id, {
   String prompt = '一只猫',
+  GenerationParams params = const GenerationParams(),
   TaskStatus status = TaskStatus.done,
   List<ImageAsset> outputs = const [],
   List<ImageAsset> references = const [],
@@ -90,7 +169,7 @@ StudioTask _task(
     taskId: id,
     provider: _provider,
     prompt: prompt,
-    params: const GenerationParams(),
+    params: params,
     references: references,
   ),
   status: status,
@@ -204,7 +283,14 @@ Future<void> _decodeSamples(WidgetTester tester, Directory root, List<String> id
   await tester.runAsync(() async {
     for (final id in ids) {
       final image = FileImage(File('${root.path}/${_asset(id).path}'));
-      for (final provider in [ResizeImage.resizeIfNeeded(640, null, image), image]) {
+      for (final provider in [
+        for (final side in [64, 128, 192])
+          ResizeImage(image, width: side, height: side, policy: ResizeImagePolicy.fit),
+        // 390 宽的双列瀑布流中，竖图按非正方形尺寸解码。
+        ResizeImage(image, width: 192, height: 256, policy: ResizeImagePolicy.fit),
+        ResizeImage.resizeIfNeeded(640, null, image),
+        image,
+      ]) {
         final stream = provider.resolve(ImageConfiguration.empty);
         final ready = Completer<void>();
         final listener = ImageStreamListener(
@@ -233,7 +319,124 @@ void _tallView(WidgetTester tester) {
 }
 
 void main() {
+  late Directory root;
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('有作品也默认历史，三种视图按顺序显示、即时切换且不重读图库', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 800);
+    addTearDown(tester.view.reset);
+    await _decodeSamples(tester, root, ['mist', 'ember']);
+    final portrait = ImageAsset.fromJson({..._asset('ember').toJson(), 'width': 450, 'height': 640});
+    await _pump(tester, root: root, recordFrames: true, tasks: [
+      _task('a', prompt: '薄雾', outputs: [_asset('mist')]),
+      _task('b', prompt: '晚霞', outputs: [portrait]),
+    ]);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store as _FakeStore;
+    const modes = {'历史': 'history', '瀑布流': 'masonry', '网格': 'grid'};
+    void checkSelection(String label) {
+      var right = 0.0;
+      for (final name in modes.keys) {
+        final chip = find.widgetWithText(ChoiceChip, name);
+        expect(chip.hitTestable(), findsOneWidget);
+        expect(tester.getTopLeft(chip).dx, greaterThan(right));
+        right = tester.getBottomRight(chip).dx;
+        expect(tester.widget<ChoiceChip>(chip).selected, name == label);
+      }
+    }
+    checkSelection('历史');
+    expect(store.settings, isEmpty);
+    await _saveFrame(tester, 'layout-default');
+    for (final label in ['瀑布流', '网格', '历史']) {
+      await tester.tap(find.text(label));
+      await tester.pump();
+      checkSelection(label);
+      if (label == '历史') {
+        expect(find.text('薄雾'), findsOneWidget);
+        expect(find.byType(GridView), findsNothing);
+      } else {
+        final grid = tester.widget<GridView>(find.byType(GridView));
+        expect(grid.gridDelegate, label == '瀑布流'
+            ? isA<MasonryLayout>()
+            : isA<SliverGridDelegateWithFixedCrossAxisCount>());
+      }
+      await tester.pumpAndSettle();
+      expect(store.settings['gallery'], {'layout': modes[label]});
+      await _saveFrame(tester, 'layout-${modes[label]}');
+    }
+    expect(store.fullReads, 1);
+    expect(store.reads, isEmpty);
+  });
+
+  testWidgets('迟到的偏好不覆盖主动点选历史，快速切换后重建等待最后一次写入', (tester) async {
+    final store = _SlowLayoutStore();
+    Future<void> mount() async {
+      await tester.pumpWidget(MaterialApp(home: GalleryPage(
+        store: store, reuse: (_) {}, retry: (_) async {}, cancel: (_) async {},
+      )));
+      await tester.pumpAndSettle();
+    }
+    await mount();
+    await tester.tap(find.text('历史'));
+    store.initialRead.complete({'layout': 'masonry'});
+    await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '历史')).selected, isTrue);
+    for (final label in ['瀑布流', '网格']) {
+      await tester.tap(find.text(label));
+      await tester.pump();
+      expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, label)).selected, isTrue);
+    }
+    expect(store.writes, ['history']);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await mount();
+    store.firstWrite.complete();
+    await tester.pumpAndSettle();
+    expect(store.settings['gallery'], {'layout': 'grid'});
+    expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '网格')).selected, isTrue);
+  });
+
+  testWidgets('瀑布流长历史按原图比例懒加载，长按多选可一次撤销', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 900);
+    addTearDown(tester.view.reset);
+    final tasks = [
+      for (var i = 0; i < 2000; i++)
+        _task('m$i', outputs: [ImageAsset.fromJson({..._asset('a1').toJson(),
+          'width': 800, 'height': i.isEven ? 1200 : 600})]),
+    ];
+    final store = _FakeStore(tasks, root);
+    await tester.pumpWidget(MaterialApp(home: GalleryPage(
+      store: store, reuse: (_) {}, retry: (_) async {}, cancel: (_) async {},
+    )));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('瀑布流'));
+    await tester.pumpAndSettle();
+    final first = find.byKey(const ValueKey('task-m0-0'));
+    final second = find.byKey(const ValueKey('task-m1-0'));
+    expect(tester.getSize(first).height, closeTo(tester.getSize(second).height * 2, 1));
+    expect(find.byType(Card).evaluate().length, lessThan(20));
+    await tester.longPress(first);
+    await tester.pumpAndSettle();
+    await tester.tap(second);
+    await tester.pumpAndSettle();
+    expect(find.text('已选择 2 项'), findsOneWidget);
+    await tester.tap(find.byTooltip('批量操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('移入回收站'));
+    await tester.pumpAndSettle();
+    expect(tasks.take(2).every((task) => task.deletedAt != null), isTrue);
+    expect(store.groupedReads, 1);
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(tasks.every((task) => task.deletedAt == null), isTrue);
+    expect(store.groupedReads, 2);
+    final scroll = tester.widget<GridView>(find.byType(GridView)).controller!;
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('task-m1999-0')).hitTestable(), findsOneWidget);
+    expect(first, findsNothing);
+    expect(store.fullReads, 1);
+  });
 
   testWidgets('任务在宽屏并排，缩窄保留选择', (tester) async {
     tester.view.devicePixelRatio = 1;
@@ -276,6 +479,207 @@ void main() {
     await tester.tap(find.byTooltip('清空搜索'));
     await tester.pumpAndSettle();
     expect(find.byType(Card), findsNWidgets(2));
+  });
+
+  testWidgets('长历史只重读变更任务，生成中可删除其他任务但不能直接删除当前任务', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 900);
+    addTearDown(tester.view.reset);
+    final tasks = [for (var i = 0; i < 2000; i++) _task('old-$i')];
+    await _pump(tester, tasks: tasks);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store as _FakeStore;
+    final scroll = tester.widget<RawScrollbar>(find.byType(RawScrollbar)).controller!;
+    final current = find.byKey(const ValueKey('task-new-card'));
+    final old = find.byKey(const ValueKey('task-old-0-card'));
+    final trash = find.byTooltip('移入回收站');
+    tasks.insert(0, _task('new', status: TaskStatus.queued));
+    store.refresh(taskId: 'new');
+    tasks[0] = _task('new', status: TaskStatus.running);
+    store.refresh(taskId: 'new');
+    await tester.pump();
+    await tester.pump();
+    expect(find.descendant(of: current, matching: trash), findsNothing);
+    expect(find.descendant(of: current, matching: find.byTooltip('停止生成')).hitTestable(), findsOneWidget);
+    await tester.tap(find.descendant(of: old, matching: trash));
+    await tester.pump();
+    await tester.pump();
+    expect(old, findsNothing);
+    expect(tasks[1].deletedAt, isNotNull);
+    expect(tasks.first.deletedAt, isNull);
+
+    tasks[0] = _task('new', status: TaskStatus.running, outputs: [_asset('a1')]);
+    store.refresh(taskId: 'new');
+    await tester.pump();
+    await tester.pump();
+    expect(_thumbnail('new', 'a1', 0), findsOneWidget);
+    expect(find.descendant(of: current, matching: trash), findsNothing);
+    tasks[0] = _task('new', outputs: [_asset('a1')]);
+    store.refresh(taskId: 'new');
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: current, matching: trash));
+    await tester.pumpAndSettle();
+    expect(current, findsNothing);
+    expect(tasks.first.deletedAt, isNotNull);
+    expect(scroll.offset, 0);
+    expect(find.byType(Card).evaluate().length, lessThan(10));
+    expect(store.fullReads, 1);
+    store.refresh();
+    await tester.pumpAndSettle();
+    expect(store.fullReads, 2);
+  });
+
+  testWidgets('2000 条连续搜索只建一次索引，批量删除失败保留选择，可重试并分组刷新', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 900);
+    addTearDown(tester.view.reset);
+    final params = _CountingParams();
+    final tasks = [for (var i = 0; i < 2000; i++) _task('t$i', prompt: '山 $i', params: params)];
+    await _pump(tester, tasks: tasks);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store as _FakeStore;
+    final search = find.byType(TextField);
+    await tester.enterText(search, '无结果');
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(params.serializations, 0);
+    await tester.enterText(search, '山 1999');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.text('1 个任务'), findsOneWidget);
+    expect(params.serializations, 2000);
+    await tester.enterText(search, 'PNG');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.text('2000 个任务'), findsOneWidget);
+    await tester.tap(find.byTooltip('选择任务').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('全选当前结果'));
+    await tester.pumpAndSettle();
+    expect(params.serializations, 2000);
+    Future<void> trash() async {
+      await tester.tap(find.byTooltip('批量操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('移入回收站'));
+      await tester.pumpAndSettle();
+    }
+    store.failUpdate = true;
+    await trash();
+    expect(find.text('请先停止任务'), findsOneWidget);
+    expect(find.text('已选择 2000 项'), findsOneWidget);
+    expect(tasks.every((t) => t.deletedAt == null), isTrue);
+    store.failUpdate = false;
+    await trash();
+    expect(tasks.every((t) => t.deletedAt != null), isTrue);
+    expect(find.byType(Card), findsNothing);
+    expect(store.fullReads, 1);
+    expect(store.groupedReads, 1);
+    expect(store.reads, isEmpty);
+  });
+
+  testWidgets('无关任务集合不重读详情，同一轮多次通知合并读取', (tester) async {
+    await _pump(tester, tasks: [_task('a', prompt: '当前详情'), _task('b'), _task('c')]);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store as _FakeStore;
+    await tester.tap(find.text('当前详情'));
+    await tester.pumpAndSettle();
+    expect(store.reads, ['a']);
+    store.refresh(taskId: 'b');
+    store.refresh(taskId: 'c');
+    await tester.pumpAndSettle();
+    expect(store.groupedReads, 1);
+    expect(store.reads, ['a']);
+    store.refreshTasks({'b', 'a'});
+    await tester.pumpAndSettle();
+    expect(store.reads, ['a', 'a']);
+    expect(store.fullReads, 1);
+  });
+
+  testWidgets('两项生成中只有匹配的预览重建，更新和清除不触发查询', (tester) async {
+    _tallView(tester);
+    await BackgroundTasks.init();
+    addTearDown(() {
+      BackgroundTasks.previews.clear();
+      FlutterForegroundTask.resetStatic();
+    });
+    final dispatch = FlutterForegroundTask.dataCallbacks.single;
+    final png = await tester.runAsync(() => File('${root.path}/${_asset('a1').path}').readAsBytes());
+    await _pump(tester, settle: false, tasks: [
+      _task('a', prompt: '预览一', status: TaskStatus.running),
+      _task('b', prompt: '预览二', status: TaskStatus.running),
+    ]);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store as _FakeStore;
+    final first = find.byKey(const ValueKey('task-a-card'));
+    final second = find.byKey(const ValueKey('task-b-card'));
+    final original = tester.widget<Card>(first);
+    final placeholder = find.descendant(of: second, matching: find.byIcon(Icons.hourglass_top));
+    final icon = tester.widget<Icon>(placeholder);
+    dispatch({'type': 'preview', 'taskId': 'a', 'bytes': png!});
+    await tester.pump();
+    await tester.pump();
+    expect(find.descendant(of: first, matching: find.byType(Image)), findsOneWidget);
+    expect(tester.widget<Card>(first), same(original));
+    expect(tester.widget<Icon>(placeholder), same(icon));
+    await tester.tap(find.text('预览一'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.textContaining('临时预览'), findsOneWidget);
+    dispatch({'type': 'preview', 'taskId': 'a', 'bytes': null});
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('临时预览'), findsNothing);
+    expect(store.fullReads, 1);
+    expect(store.reads, ['a']);
+  });
+
+  testWidgets('相同字节请求合并，失败后可重读，超过缓存上限淘汰旧图', (tester) async {
+    final store = _SvgStore();
+    Future<void> show(String id) async {
+      final asset = ImageAsset(id: id, hash: id, path: 'assets/$id.svg', mime: 'image/svg+xml', bytes: 1);
+      await tester.pumpWidget(MaterialApp(home: Row(children: [
+        for (var i = 0; i < 2; i++) StudioImage(store: store, asset: asset),
+      ])));
+      await tester.pump();
+    }
+    await show('fail');
+    expect(store.readsOfAsset, 1);
+    expect(find.byIcon(Icons.broken_image_outlined), findsNWidgets(2));
+    await show('ok');
+    await show('fail');
+    expect(store.readsOfAsset, 3);
+    await show('ok');
+    expect(store.readsOfAsset, 3);
+    for (var i = 0; i < 64; i++) {
+      await show('item-$i');
+    }
+    await show('ok');
+    expect(store.readsOfAsset, 68);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('缩略图按像素尺寸解码，定位失败时仍能关闭并重新打开灯箱', (tester) async {
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    final task = _task('test', outputs: [_asset('a1')]);
+    final store = _FakeStore([task], root);
+    final output = generatedOutputs([task]).single;
+    final scope = Object();
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+        GestureDetector(
+          onTap: () => openOutputPreview(context, store,
+              outputs: [output], initial: output, heroScope: scope,
+              prepareReturn: (_) async => throw StateError('目标已卸载'),
+              showActions: (_, _, _) async {}),
+          child: SizedBox(width: 100, height: 112, child: previewThumbnail(store, output.asset)),
+        )))));
+    final thumbnail = tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(thumbnail.width, 256);
+    expect(thumbnail.height, 256);
+    expect(thumbnail.policy, ResizeImagePolicy.fit);
+    for (var i = 0; i < 2; i++) {
+      await tester.tap(find.byType(StudioImage));
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭预览'));
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsNothing);
+    }
   });
 
   testWidgets('窄屏历史卡片使用图标操作，恢复与永久删除保留原行为', (tester) async {
@@ -537,8 +941,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  late Directory root;
-
   setUpAll(() async {
     root = await Directory.systemTemp.createTemp('gallery_page_test_');
     final assets = Directory('${root.path}/assets');
@@ -565,11 +967,18 @@ void main() {
 
   testWidgets('回收站图标打开独立页面且可以返回作品', (tester) async {
     await _pump(tester, tasks: [_task('t1')]);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store;
+    await tester.tap(find.text('历史'));
+    await tester.pumpAndSettle();
     expect(find.text('管理分类'), findsNothing);
     await tester.tap(find.byTooltip('回收站'));
     await tester.pumpAndSettle();
     expect(find.text('回收站为空，删除的作品会保留 15 天'), findsOneWidget);
     expect(find.byType(BackButton), findsOneWidget);
+    await tester.tap(find.text('网格'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '网格')).selected, isTrue);
+    expect(await store.readGalleryLayout(), 'history');
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
     expect(find.text('作品'), findsOneWidget);
@@ -768,6 +1177,34 @@ void main() {
     expect(find.byType(InteractiveViewer), findsOneWidget);
   });
 
+  testWidgets('瀑布流从首图跨轮翻到远处末图，关闭准确返回非等高缩略图', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 730);
+    addTearDown(tester.view.reset);
+    await _decodeSamples(tester, root, ['mist', 'ember']);
+    final portrait = ImageAsset.fromJson({..._asset('ember').toJson(), 'width': 450, 'height': 640});
+    await _pump(tester, root: root, tasks: [
+      _task('first', outputs: [_asset('mist')]),
+      _task('last', outputs: [for (var i = 0; i < 13; i++) i.isEven ? portrait : _asset('mist')]),
+    ]);
+    await tester.tap(find.text('瀑布流'));
+    await tester.pumpAndSettle();
+    final end = _thumbnail('last', 'ember', 12);
+    expect(end, findsNothing);
+    await tester.tap(_thumbnail('first', 'mist', 0));
+    await tester.pumpAndSettle();
+    for (var i = 1; i < 14; i++) {
+      await tester.tap(find.byTooltip('下一张'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.text('14/14'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(end.hitTestable(), findsOneWidget);
+    expect(tester.getSize(end).height, greaterThan(tester.getSize(end).width));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('历史灯箱按筛选和轮内顺序双向翻图，系统返回飞向跨屏末图', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 760);
@@ -837,10 +1274,17 @@ void main() {
     await tester.drag(landed, const Offset(0, 210));
     await tester.pumpAndSettle();
     expect(scroll.offset, lessThan(0)); // 新锚点上方的历史仍可浏览
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(of: card, matching: find.byTooltip('移入回收站')));
+    await tester.pumpAndSettle();
+    expect(card, findsNothing);
+    expect(find.byKey(const ValueKey('task-empty-34-card')).hitTestable(), findsOneWidget);
+    expect(original, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('纯图和灯箱长按操作使用当前输出，跨屏缩回网格且保留多选', (tester) async {
+  testWidgets('纯图菜单和灯箱长按操作使用当前输出，跨屏缩回网格可长按多选', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 760);
     addTearDown(tester.view.reset);
@@ -875,7 +1319,10 @@ void main() {
     await tester.pumpAndSettle();
 
     final second = _thumbnail('coast', 'ember', 1);
-    await tester.longPress(second);
+    await tester.tap(find.descendant(
+      of: find.byKey(const ValueKey('task-coast-1')),
+      matching: find.byTooltip('图片操作'),
+    ));
     await tester.pumpAndSettle();
     final sheet = find.byKey(const ValueKey('generated-image-actions'));
     expect(find.descendant(of: sheet, matching: find.text('第 2 张 · 共 2 张')), findsOneWidget);
@@ -923,8 +1370,6 @@ void main() {
     expect(find.byType(GridView), findsOneWidget);
 
     await tester.longPress(_thumbnail('ridge', 'fern', 21));
-    await tester.pumpAndSettle();
-    await tester.tap(find.descendant(of: sheet, matching: find.text('选择任务')));
     await tester.pumpAndSettle();
     expect(find.text('已选择 1 项'), findsOneWidget);
     expect(find.byTooltip('批量操作'), findsOneWidget);

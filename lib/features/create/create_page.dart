@@ -159,11 +159,14 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
     asyncProtocol: _provider?.protocol.isAsync == true,
   );
   Timer? _saveTimer;
+  int _editVersion = 0;
   bool _loading = true, _submitting = false, _picking = false;
   String? _error;
   final _sheet = DraggableScrollableController();
   double _minimumExtent = .16, _sheetHeight = 600;
-  bool _canCollapse = true;
+  late bool _canCollapse = widget.seed != null;
+  bool _tasksOpen = false;
+  final _activeCount = ValueNotifier(0);
 
   void _sheetChanged() {
     final canCollapse = _sheet.size > _minimumExtent + .01;
@@ -275,6 +278,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
   }
 
   Future<void> _refreshProviders() async {
+    if (widget.store.changedTaskIds != null) return;
     try {
       if (_draftLoaded && (await widget.store.setting(StudioStore.draftRevisionKey))?['id'] != _draftRevision && mounted) {
         _saveTimer?.cancel();
@@ -301,6 +305,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
   }
 
   void _scheduleSave() {
+    _editVersion++;
     _saveTimer?.cancel();
     _saveTimer = Timer(
       const Duration(milliseconds: 500),
@@ -406,7 +411,12 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
         'postprocessors': _postprocessors.map((e) => e.toJson()).toList(),
       }, _draftRevision);
     } catch (_) {
-      if (mounted) _update(() => _error = '草稿保存失败，请检查存储空间');
+      if (!mounted) return;
+      const message = '草稿保存失败，请检查存储空间';
+      _update(() => _error ??= message);
+      if (_sheet.isAttached) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(message)));
+      }
     }
   }
 
@@ -523,6 +533,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
   }
 
   Future<void> _generate() async {
+    if (_submitting) return;
     if (_params.size.isEmpty) {
       _update(() => _error = '请输入有效的自定义分辨率');
       return;
@@ -537,11 +548,10 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
       _error = null;
     });
     try {
-      if ((await widget.store.apiKey(provider.id, baseUrl: provider.baseUrl))?.trim().isNotEmpty != true) {
-        widget.openProviders();
-        return;
-      }
-      await _save();
+      final version = _editVersion;
+      _saveTimer?.cancel();
+      unawaited(_save());
+      // 在首次等待前固定整份输入，避免读密钥期间的编辑混入本次任务。
       final model = _selectedModel(provider);
       final warning = _asyncInputWarning;
       if (warning != null) throw FormatException(warning);
@@ -560,8 +570,6 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
           },
       });
       final id = newId();
-      if (!mounted) return;
-      FocusScope.of(context).unfocus();
       for (final step in [..._preprocessors, ..._postprocessors]) {
         final processor = findProcessor(_processors, step);
         final invalid = processor == null
@@ -573,22 +581,30 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
       if (_preprocessors.isNotEmpty && _references.isEmpty)
         throw const FormatException('预处理需要至少一张参考图');
       final capabilities = _capabilities;
-      await widget.submit(
-        GenerationInput(
-          taskId: id,
-          provider: selectedProvider,
-          prompt: _prompt.text.trim(),
-          params: _params,
-          references: List.of(_references),
-          parentTaskId: _seed?.parentTaskId,
-          parentAssetId: _seed?.parentAssetId,
-          mask: capabilities?.supportsMask == false ? null : _mask,
-          markup: capabilities?.supportsMarkup == false ? null : _markup,
-          preprocessors: List.of(_preprocessors),
-          postprocessors: List.of(_postprocessors),
-        ),
+      final input = GenerationInput(
+        taskId: id,
+        provider: selectedProvider,
+        prompt: _prompt.text.trim(),
+        params: _params,
+        references: List.of(_references),
+        parentTaskId: _seed?.parentTaskId,
+        parentAssetId: _seed?.parentAssetId,
+        mask: capabilities?.supportsMask == false ? null : _mask,
+        markup: capabilities?.supportsMarkup == false ? null : _markup,
+        preprocessors: List.of(_preprocessors),
+        postprocessors: List.of(_postprocessors),
       );
-      if (mounted) await _collapseComposer();
+      FocusScope.of(context).unfocus();
+      final key = await widget.store.apiKey(provider.id, baseUrl: provider.baseUrl);
+      if (!mounted) return;
+      if (key?.trim().isNotEmpty != true) {
+        widget.openProviders();
+        return;
+      }
+      await widget.submit(input);
+      if (mounted && version == _editVersion && _error == null) {
+        unawaited(_collapseComposer(save: false));
+      }
     } catch (error) {
       if (mounted)
         _update(
@@ -609,6 +625,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     unawaited(_save());
+    _activeCount.dispose();
     _sheet.dispose();
     _promptFocus.dispose();
     _prompt.dispose();
@@ -617,22 +634,27 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading)
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (_loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 860;
         final topSafe = MediaQuery.paddingOf(context).top;
         final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
         final bottomSafe = MediaQuery.paddingOf(context).bottom;
-        final sheetHeight = (constraints.maxHeight - topSafe - bottomInset)
-            .clamp(0.0, constraints.maxHeight);
+        final available = (constraints.maxHeight - topSafe - bottomInset).clamp(0.0, constraints.maxHeight);
+        // 拉到最高或弹出键盘时，抽屉顶边仍停在工具栏下方。
+        final sheetHeight = ((available - kToolbarHeight) / .94).clamp(0.0, available);
         final minimumExtent = ((96 + bottomSafe) / sheetHeight).clamp(.12, .5);
         final initialExtent = _canCollapse ? .5 : minimumExtent;
         return PopScope(
-          canPop: wide || !_canCollapse,
+          canPop: (wide || !_canCollapse) && !_tasksOpen,
           onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && !wide) unawaited(_collapseComposer());
+            if (didPop) return;
+            if (!wide && _canCollapse) {
+              unawaited(_collapseComposer());
+            } else if (_tasksOpen) {
+              _switchToTasks(false);
+            }
           },
           child: Stack(
             children: [
@@ -642,13 +664,28 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                 retry: widget.retry,
                 resumeRemote: widget.resumeRemote,
                 cancel: widget.cancel,
-                title: 'Pixdraft',
+                title: _tasksOpen ? '任务中心' : 'Pixdraft',
+                onBackToWorks: _tasksOpen ? () => _switchToTasks(false) : null,
+                activeCount: _activeCount,
                 headerActions: [
                   IconButton(
                     tooltip: '提示词库',
                     onPressed: _promptLibrary,
                     icon: const Icon(Icons.bookmarks_outlined),
                   ),
+                  if (!_tasksOpen)
+                    ValueListenableBuilder(
+                      valueListenable: _activeCount,
+                      builder: (_, count, _) => IconButton(
+                        tooltip: '任务中心',
+                        onPressed: () => _switchToTasks(true),
+                        icon: Badge.count(
+                          isLabelVisible: count > 0,
+                          count: count,
+                          child: const Icon(Icons.schedule_rounded),
+                        ),
+                      ),
+                    ),
                   IconButton(
                     tooltip: '设置',
                     onPressed: widget.openSettings,
@@ -661,11 +698,8 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                     : ListenableBuilder(
                         listenable: _sheet,
                         builder: (_, _) => SizedBox(
-                          height: bottomInset +
-                              sheetHeight *
-                                  (_sheet.isAttached
-                                      ? _sheet.size
-                                      : initialExtent),
+                          height:
+                              bottomInset + sheetHeight * (_sheet.isAttached ? _sheet.size : initialExtent),
                         ),
                       ),
                 sidebar: wide
@@ -678,7 +712,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
               if (!wide)
                 Positioned.fill(
                   child: Padding(
-                    padding: EdgeInsets.only(bottom: bottomInset),
+                    padding: EdgeInsets.only(top: available - sheetHeight, bottom: bottomInset),
                     child: SafeArea(
                       bottom: false,
                       child: LayoutBuilder(
@@ -692,210 +726,9 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                             minChildSize: _minimumExtent,
                             maxChildSize: .94,
                             snap: true,
-                            snapSizes: const [.5],
+                            snapSizes: minimumExtent < .5 ? const [.5] : null,
                             shouldCloseOnMinExtent: false,
-                            builder: (context, scrollController) => Material(
-                              color: Theme.of(context).colorScheme.surface,
-                              elevation: 8,
-                              clipBehavior: Clip.antiAlias,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: const BorderRadius.vertical(
-                                  top: Radius.circular(24),
-                                ),
-                                side: BorderSide(
-                                  color: Theme.of(context).dividerColor,
-                                ),
-                              ),
-                              child: LayoutBuilder(
-                                builder: (context, panel) {
-                                  final showContent =
-                                      panel.maxHeight >= 240 ||
-                                      (_sheetHeight < 480 &&
-                                          panel.maxHeight >
-                                              _sheetHeight * _minimumExtent +
-                                                  4);
-                                  final pinSubmit = panel.maxHeight >= 220;
-                                  return Column(
-                                    children: [
-                                      GestureDetector(
-                                        behavior: HitTestBehavior.opaque,
-                                        onVerticalDragUpdate: (details) =>
-                                            _sheet.jumpTo(
-                                              (_sheet.size -
-                                                      details.delta.dy /
-                                                          _sheetHeight)
-                                                  .clamp(_minimumExtent, .94),
-                                            ),
-                                        onVerticalDragEnd: (details) {
-                                          final velocity =
-                                              details.primaryVelocity ?? 0;
-                                          final target = velocity > 500
-                                              ? _minimumExtent
-                                              : velocity < -500
-                                              ? .94
-                                              : [
-                                                  _minimumExtent,
-                                                  .5,
-                                                  .94,
-                                                ].reduce(
-                                                  (a, b) =>
-                                                      (a - _sheet.size).abs() <
-                                                          (b - _sheet.size)
-                                                              .abs()
-                                                      ? a
-                                                      : b,
-                                                );
-                                          unawaited(
-                                            target == _minimumExtent
-                                                ? _collapseComposer()
-                                                : _resizeComposer(target),
-                                          );
-                                        },
-                                        child: InkWell(
-                                          key: const ValueKey('open-composer'),
-                                          onTap: _openComposer,
-                                          child: Padding(
-                                            padding: const EdgeInsets.fromLTRB(
-                                              20,
-                                              10,
-                                              8,
-                                              4,
-                                            ),
-                                            child: Column(
-                                              children: [
-                                                Container(
-                                                  width: 44,
-                                                  height: 4,
-                                                  decoration: BoxDecoration(
-                                                    color: Theme.of(context)
-                                                        .dividerColor,
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          4,
-                                                        ),
-                                                  ),
-                                                ),
-                                                const SizedBox(height: 6),
-                                                Row(
-                                                  children: [
-                                                    Expanded(
-                                                      child: Column(
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .start,
-                                                        mainAxisSize:
-                                                            MainAxisSize.min,
-                                                        children: [
-                                                          Text(
-                                                            '写提示词',
-                                                            style:
-                                                                Theme.of(
-                                                                      context,
-                                                                    )
-                                                                    .textTheme
-                                                                    .titleMedium,
-                                                          ),
-                                                          if (!showContent)
-                                                            Text(
-                                                              _prompt.text
-                                                                      .trim()
-                                                                      .isEmpty
-                                                                  ? '向上展开，添加参考图和调整参数'
-                                                                  : _prompt.text
-                                                                        .trim(),
-                                                              maxLines: 1,
-                                                              overflow:
-                                                                  TextOverflow
-                                                                      .ellipsis,
-                                                              style:
-                                                                  Theme.of(
-                                                                        context,
-                                                                      )
-                                                                      .textTheme
-                                                                      .bodySmall,
-                                                            ),
-                                                        ],
-                                                      ),
-                                                    ),
-                                                    if (showContent)
-                                                      IconButton(
-                                                        tooltip: '提示词库',
-                                                        onPressed:
-                                                            _promptLibrary,
-                                                        icon: const Icon(
-                                                          Icons
-                                                              .bookmarks_outlined,
-                                                        ),
-                                                      ),
-                                                    IconButton(
-                                                      tooltip: showContent
-                                                          ? '收起输入面板'
-                                                          : '展开输入面板',
-                                                      onPressed: showContent
-                                                          ? _collapseComposer
-                                                          : _openComposer,
-                                                      icon: Icon(
-                                                        showContent
-                                                            ? Icons
-                                                                  .keyboard_arrow_down
-                                                            : Icons
-                                                                  .keyboard_arrow_up,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      const Divider(height: 1),
-                                      Expanded(
-                                        child: ExcludeFocus(
-                                          excluding: !showContent,
-                                          child: Offstage(
-                                            offstage: !showContent,
-                                            child: SingleChildScrollView(
-                                              controller: scrollController,
-                                              keyboardDismissBehavior:
-                                                  ScrollViewKeyboardDismissBehavior
-                                                      .onDrag,
-                                              padding:
-                                                  const EdgeInsets.fromLTRB(
-                                                    20,
-                                                    16,
-                                                    20,
-                                                    12,
-                                                  ),
-                                              child: Column(
-                                                children: [
-                                                  _composerContent(),
-                                                  if (!pinSubmit)
-                                                    _submitControls(context),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      if (showContent && pinSubmit)
-                                        SafeArea(
-                                          top: false,
-                                          child: Padding(
-                                            padding: const EdgeInsets.fromLTRB(
-                                              20,
-                                              8,
-                                              20,
-                                              12,
-                                            ),
-                                            child: _submitControls(context),
-                                          ),
-                                        ),
-                                    ],
-                                  );
-                                },
-                              ),
-                            ),
+                            builder: _mobileComposer,
                           );
                         },
                       ),
@@ -909,14 +742,151 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _mobileComposer(BuildContext context, ScrollController scroll) {
+    final colors = Theme.of(context).colorScheme;
+    // 拖动只调整视口；参数表单、插件和草稿不随每帧重新构建。
+    final form = _composerContent();
+    return LayoutBuilder(
+      builder: (context, panel) {
+        final showContent =
+            panel.maxHeight > _sheetHeight * _minimumExtent + 4 &&
+            (panel.maxHeight >= 220 || _sheetHeight < 440);
+        final pinSubmit = panel.maxHeight >= 220;
+        final header = panel.maxHeight < 72
+            ? IconButton(
+                tooltip: showContent ? '收起输入面板' : '展开输入面板',
+                onPressed: showContent ? _collapseComposer : _openComposer,
+                icon: Icon(showContent ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up),
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(height: 10),
+                  Container(
+                    height: 4,
+                    width: 42,
+                    decoration: ShapeDecoration(shape: const StadiumBorder(), color: colors.outlineVariant),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 4, 8, 4),
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          radius: 19,
+                          backgroundColor: colors.secondaryContainer,
+                          foregroundColor: colors.onSecondaryContainer,
+                          child: const Icon(Icons.auto_awesome_outlined, size: 20),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text('写提示词', style: Theme.of(context).textTheme.titleMedium, maxLines: 1),
+                              if (!showContent &&
+                                  panel.maxHeight >= 46 + MediaQuery.textScalerOf(context).scale(32))
+                                Text(
+                                  _prompt.text.trim().isEmpty ? '描述画面或添加参考图' : _prompt.text.trim(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.bodySmall
+                                      ?.copyWith(color: colors.onSurfaceVariant),
+                                ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: showContent ? '收起输入面板' : '展开输入面板',
+                          onPressed: showContent ? _collapseComposer : _openComposer,
+                          icon: Icon(showContent ? Icons.keyboard_arrow_down : Icons.keyboard_arrow_up),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+        return Material(
+          color: colors.surface,
+          elevation: 6,
+          shadowColor: Colors.black38,
+          clipBehavior: Clip.antiAlias,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          child: Column(
+            children: [
+              SizedBox(
+                height: showContent ? null : panel.maxHeight,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragUpdate: (details) {
+                    _sheet.jumpTo((_sheet.size - details.delta.dy / _sheetHeight).clamp(_minimumExtent, .94));
+                  },
+                  onVerticalDragEnd: (details) {
+                    final velocity = details.primaryVelocity ?? 0;
+                    final target = velocity > 500
+                        ? _minimumExtent
+                        : velocity < -500
+                        ? .94
+                        : [
+                            _minimumExtent,
+                            .5,
+                            .94,
+                          ].reduce((a, b) => (a - _sheet.size).abs() < (b - _sheet.size).abs() ? a : b);
+                    if (target == _minimumExtent) {
+                      unawaited(_collapseComposer());
+                    } else {
+                      _resizeComposer(target);
+                    }
+                  },
+                  child: InkWell(
+                    key: const ValueKey('open-composer'),
+                    onTap: _openComposer,
+                    child: Align(alignment: Alignment.topCenter, heightFactor: 1, child: header),
+                  ),
+                ),
+              ),
+              Expanded(
+                child: ExcludeFocus(
+                  excluding: !showContent,
+                  child: Offstage(
+                    offstage: !showContent,
+                    child: SingleChildScrollView(
+                      controller: scroll,
+                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
+                      child: Column(children: [form, if (!pinSubmit) _submitControls(context)]),
+                    ),
+                  ),
+                ),
+              ),
+              if (showContent && pinSubmit)
+                SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+                    child: _submitControls(context),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  void _switchToTasks(bool open) {
+    FocusScope.of(context).unfocus();
+    if (_sheet.isAttached && _canCollapse) unawaited(_collapseComposer());
+    if (open != _tasksOpen) setState(() => _tasksOpen = open);
+  }
+
   Widget _wideComposer(BuildContext context) => CallbackShortcuts(
-    bindings: {
-      const SingleActivator(LogicalKeyboardKey.escape): () =>
-          _promptFocus.unfocus(),
-    },
+    bindings: {const SingleActivator(LogicalKeyboardKey.escape): () => _promptFocus.unfocus()},
     child: FocusTraversalGroup(
       child: Material(
-        color: Theme.of(context).colorScheme.surfaceContainerLow,
+        color: Theme.of(context).colorScheme.surface,
+        borderRadius: BorderRadius.circular(24),
+        clipBehavior: Clip.antiAlias,
         child: LayoutBuilder(
           builder: (context, constraints) {
             final pinSubmit = constraints.maxHeight >= 240;
@@ -926,31 +896,27 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                 if (constraints.maxHeight >= 140)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-                    child: Text(
-                      '创作',
-                      style: Theme.of(context).textTheme.titleLarge,
+                    child: Row(
+                      children: [
+                        Icon(Icons.auto_awesome_outlined, color: Theme.of(context).colorScheme.secondary),
+                        const SizedBox(width: 10),
+                        Text('创作', style: Theme.of(context).textTheme.titleLarge),
+                      ],
                     ),
                   ),
                 Expanded(
                   child: SingleChildScrollView(
                     primary: false,
-                    keyboardDismissBehavior:
-                        ScrollViewKeyboardDismissBehavior.onDrag,
+                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                     padding: const EdgeInsets.all(20),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _composerContent(),
-                        if (!pinSubmit) _submitControls(context),
-                      ],
+                      children: [_composerContent(), if (!pinSubmit) _submitControls(context)],
                     ),
                   ),
                 ),
                 if (pinSubmit)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
-                    child: _submitControls(context),
-                  ),
+                  Padding(padding: const EdgeInsets.fromLTRB(20, 8, 20, 12), child: _submitControls(context)),
               ],
             );
           },
@@ -979,7 +945,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                 dimension: 18,
                 child: CircularProgressIndicator(strokeWidth: 2),
               )
-            : const Icon(Icons.arrow_forward),
+            : const Icon(Icons.auto_awesome_rounded),
         label: Text(_provider == null ? '配置供应商' : '生成 ${_params.count} 张图片'),
       ),
     ],
@@ -992,28 +958,36 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
       final route = ModalRoute.of(context);
       if (route != null)
         Navigator.of(context).popUntil((candidate) => candidate == route);
-      unawaited(_openComposer());
+      _openComposer();
     });
   }
 
-  Future<void> _resizeComposer(double extent) async {
-    if (!_sheet.isAttached) return;
-    await _sheet.animateTo(
+  void _resizeComposer(double extent) {
+    if (!_sheet.isAttached || _sheet.size == extent) return;
+    // 拖动会取消 animateTo，取消后的 Future 不保证完成。
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _sheet.jumpTo(extent);
+      return;
+    }
+    unawaited(_sheet.animateTo(
       extent,
       duration: const Duration(milliseconds: 250),
       curve: Curves.easeOutCubic,
-    );
+    ));
   }
 
-  Future<void> _openComposer() => _resizeComposer(.94);
+  void _openComposer() => _resizeComposer(.94);
 
-  Future<void> _collapseComposer() async {
+  Future<void> _collapseComposer({bool save = true}) async {
+    if (save) {
+      _saveTimer?.cancel();
+      unawaited(_save());
+    }
+    if (!_sheet.isAttached) return;
     FocusScope.of(context).unfocus();
+    final version = _editVersion;
     await WidgetsBinding.instance.endOfFrame;
-    if (!mounted) return;
-    await _resizeComposer(_minimumExtent);
-    _saveTimer?.cancel();
-    await _save();
+    if (mounted && version == _editVersion) _resizeComposer(_minimumExtent);
   }
 
   Widget _composerContent() {
@@ -1038,9 +1012,12 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
           children: [
             Text('提示词', style: Theme.of(context).textTheme.titleSmall),
             const Spacer(),
-            Text(
-              '${_prompt.text.trim().length} 字',
-              style: Theme.of(context).textTheme.bodySmall,
+            ValueListenableBuilder(
+              valueListenable: _prompt,
+              builder: (context, value, _) => Text(
+                '${value.text.trim().length} 字',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ),
           ],
         ),
@@ -1053,8 +1030,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
           maxLines: 6,
           onTap: _openComposer,
           onChanged: (_) {
-            unawaited(_openComposer());
-            _update(() {});
+            _openComposer();
             _scheduleSave();
           },
           decoration: const InputDecoration(hintText: '描述你想生成的图片…'),
@@ -1225,12 +1201,14 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
           runSpacing: 8,
           children: [
             ActionChip(
+              backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
               avatar: const Icon(Icons.hub_outlined, size: 18),
               label: Text(provider?.name ?? '配置第一个供应商'),
               onPressed: _selectProvider,
             ),
             if (rules == null || rules.sizeField != null)
             ActionChip(
+              backgroundColor: Theme.of(context).colorScheme.surfaceContainerLow,
               avatar: const Icon(Icons.aspect_ratio, size: 18),
               label: Text('尺寸 ${_params.size == 'auto' ? '自动' : _params.size}'),
               onPressed: _selectSize,
@@ -1571,7 +1549,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
     if (prompt != null && mounted) {
       _update(() => _prompt.text = prompt);
       _scheduleSave();
-      unawaited(_openComposer());
+      _openComposer();
     }
   }
 }

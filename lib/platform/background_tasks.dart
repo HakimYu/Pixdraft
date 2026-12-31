@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -22,16 +21,20 @@ class BackgroundTasks {
   static const drainCommand = 'drain';
   static const cancelCommand = 'cancel';
   static const cancelButtonId = 'cancel_active_task';
-  static final _changes = StreamController<void>.broadcast();
-  static final _acknowledged = <String>{};
+  static final _changes = StreamController<String?>.broadcast();
+  static final _requests = <String, Completer<bool>>{};
+  static final _previewChanges = StreamController<String>.broadcast();
   static final previews = <String, Uint8List>{};
   static bool _initialized = false;
-  static bool get _usesService => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  static bool get usesService => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   static final _process = Expando<BackgroundTaskHandler>();
-  static Stream<void> get changes => _changes.stream;
+  static Stream<String?> get changes => _changes.stream;
+
+  /// 仅更新对应任务的临时图；previews[id] 为空表示已清除。
+  static Stream<String> get previewChanges => _previewChanges.stream;
 
   static Future<void> init() async {
-    if (!_usesService || _initialized) return;
+    if (!usesService || _initialized) return;
     FlutterForegroundTask.initCommunicationPort();
     FlutterForegroundTask.init(
       androidNotificationOptions: AndroidNotificationOptions(
@@ -55,12 +58,10 @@ class BackgroundTasks {
 
   /// 等到后台实际接收排空命令；插件的 running 标志早于 Dart 通道就绪。
   static Future<BackgroundStartResult> start({StudioStore? store}) async {
-    if (!_usesService) {
+    if (!usesService) {
       if (store == null) return const BackgroundStartResult.failed('本地工作台未打开');
-      final handler = _process[store] ??= BackgroundTaskHandler.inProcess(store, (values) {
-        previews..clear()..addAll(values);
-        _changes.add(null);
-      });
+      final handler = _process[store] ??=
+          BackgroundTaskHandler.inProcess(store, _onTaskData);
       try {
         await handler.startInProcess();
       } on Object catch (_) {
@@ -69,48 +70,61 @@ class BackgroundTasks {
       return const BackgroundStartResult.started();
     }
     final requestId = newId();
+    final accepted = _requests[requestId] = Completer<bool>();
     try {
       await init();
       await _requestNotificationPermission();
       final deadline = DateTime.now().add(const Duration(seconds: 10));
       do {
-        if (!await FlutterForegroundTask.isRunningService) {
-          final result = await FlutterForegroundTask.startService(
-            serviceId: serviceId,
-            serviceTypes: const [ForegroundServiceTypes.dataSync],
-            notificationTitle: '图片生成进行中',
-            notificationIcon: const NotificationIcon(
-              metaDataName: 'com.dinosaur.imagegen.generation_running_icon',
-              largeIconMetaDataName: 'com.dinosaur.imagegen.generation_running_large_icon',
-            ),
-            notificationText: '任务正在后台执行，点击返回应用',
-            notificationButtons: const [NotificationButton(id: cancelButtonId, text: '取消全部任务')],
-            callback: backgroundTaskCallback,
-          );
-          if (result is ServiceRequestFailure && result.error is! ServiceAlreadyStartedException) {
-            return BackgroundStartResult.failed(_describeStartError(result.error));
-          }
+        final result = await (_starting ??= _ensureService().whenComplete(() {
+          _starting = null;
+        }));
+        if (result is ServiceRequestFailure && result.error is! ServiceAlreadyStartedException) {
+          return BackgroundStartResult.failed(_describeStartError(result.error));
         }
         FlutterForegroundTask.sendDataToTask({'command': drainCommand, 'requestId': requestId});
-        await Future<void>.delayed(const Duration(milliseconds: 200));
-        if (_acknowledged.remove(requestId)) return const BackgroundStartResult.started();
+        if (await accepted.future.timeout(
+          const Duration(milliseconds: 200),
+          onTimeout: () => false,
+        )) {
+          return const BackgroundStartResult.started();
+        }
       } while (DateTime.now().isBefore(deadline));
       return const BackgroundStartResult.failed('后台通道未就绪，请在作品页重试此任务');
     } on Object catch (error) {
       return BackgroundStartResult.failed(_describeStartError(error));
     } finally {
-      _acknowledged.remove(requestId);
+      _requests.remove(requestId);
     }
   }
 
+  // 并发提交只启动一个 engine；每次入队仍独立握手，避免漏掉后来的任务。
+  static Future<ServiceRequestResult?>? _starting;
+
+  static Future<ServiceRequestResult?> _ensureService() async {
+    if (await FlutterForegroundTask.isRunningService) return null;
+    return FlutterForegroundTask.startService(
+      serviceId: serviceId,
+      serviceTypes: const [ForegroundServiceTypes.dataSync],
+      notificationTitle: '图片生成进行中',
+      notificationIcon: const NotificationIcon(
+        metaDataName: 'com.dinosaur.imagegen.generation_running_icon',
+        largeIconMetaDataName: 'com.dinosaur.imagegen.generation_running_large_icon',
+      ),
+      notificationText: '任务正在后台执行，点击返回应用',
+      notificationButtons: const [NotificationButton(id: cancelButtonId, text: '取消全部任务')],
+      callback: backgroundTaskCallback,
+    );
+  }
+
   static Future<void> cancel({String? taskId, StudioStore? store}) async {
-    final process = !_usesService && store != null ? _process[store] : null;
+    final process = !usesService && store != null ? _process[store] : null;
     if (process != null) {
       await process.cancelInProcess(taskId);
       return;
     }
     try {
-      if (_usesService && await FlutterForegroundTask.isRunningService) {
+      if (usesService && await FlutterForegroundTask.isRunningService) {
         FlutterForegroundTask.sendDataToTask({'command': cancelCommand, 'taskId': ?taskId});
         return;
       }
@@ -124,11 +138,10 @@ class BackgroundTasks {
   }
 
   static Future<void> recoverInProcess(StudioStore store) async {
-    if (!_usesService) await store.recoverInterrupted();
+    if (!usesService) await store.recoverInterrupted();
   }
 
   static Future<void> resumeQueue(StudioStore store) async {
-    if (_usesService && await FlutterForegroundTask.isRunningService) return;
     final pending = await store.db.query('tasks', columns: ['id'],
         where: "deleted_at IS NULL AND status IN ('queued', 'running')", limit: 1);
     if (pending.isNotEmpty) {
@@ -137,25 +150,32 @@ class BackgroundTasks {
   }
 
   static Future<bool> recoverStaleTasks(StudioStore store) async {
-    if (_usesService && await FlutterForegroundTask.isRunningService) return false;
+    if (usesService && await FlutterForegroundTask.isRunningService) return false;
     await store.recoverInterrupted();
     return true;
   }
 
   static void _onTaskData(Object data) {
     if (data is Map && data['ack'] is String) {
-      _acknowledged.add(data['ack'] as String);
+      final request = _requests[data['ack']];
+      if (request != null && !request.isCompleted) request.complete(true);
       return;
     }
-    if (data is Map && data['previews'] is Map) {
-      previews.clear();
-      for (final entry in (data['previews'] as Map).entries) {
-        if (entry.key is String && entry.value is String) {
-          try { previews[entry.key as String] = base64Decode(entry.value as String); } on FormatException catch (_) { /* 临时预览可丢弃。 */ }
-        }
+    if (data is! Map) return;
+    final taskId = data['taskId'];
+    if (data['type'] == 'preview' && taskId is String) {
+      final bytes = data['bytes'];
+      if (bytes is Uint8List) {
+        previews[taskId] = bytes;
+      } else if (bytes == null) {
+        previews.remove(taskId);
+      } else {
+        return;
       }
+      _previewChanges.add(taskId);
+    } else if (data['type'] == 'changed') {
+      _changes.add(taskId is String ? taskId : null);
     }
-    _changes.add(null);
   }
 
   static Future<void> _requestNotificationPermission() async {

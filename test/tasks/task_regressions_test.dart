@@ -154,6 +154,23 @@ void main() {
     expect(client.calls, 1);
   });
 
+  test('错误日志写入失败仍结束本轮，保留原错误和已保存图片', () async {
+    await enqueue(count: 2);
+    await store.db.execute("CREATE TRIGGER fail_log BEFORE INSERT ON errors BEGIN SELECT RAISE(ABORT, 'log failed'); END");
+    final running = runner.drain();
+    await client.started.future;
+    client.events.add(GenerationEvent('image', bytes: png));
+    client.events.addError(const FormatException('中途断开'));
+    await client.events.close();
+    await running;
+    final task = (await store.tasks()).single;
+    expect(task.status, TaskStatus.partialError);
+    expect(task.error, contains('中途断开'));
+    expect(task.outputs, hasLength(1));
+    expect((await store.db.query('attempts')).single['ended_at'], isNotNull);
+    expect(client.calls, 1);
+  });
+
   test('执行记录插入失败回滚状态和次数，不发 API，下次调度可恢复', () async {
     await enqueue();
     await store.db.execute("CREATE TRIGGER fail_attempt BEFORE INSERT ON attempts BEGIN SELECT RAISE(ABORT, 'attempt write failed'); END");

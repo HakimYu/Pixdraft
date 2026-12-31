@@ -17,6 +17,7 @@ class _FakeForegroundTaskPlatform extends FlutterForegroundTaskPlatform {
   Function? entryCallback;
   NotificationIcon? startedWithIcon;
   int droppedMessages = 0;
+  bool stopping = false;
   final List<Object> sentToTask = [];
   final List<ForegroundServiceTypes> requestedTypes = [];
 
@@ -48,6 +49,11 @@ class _FakeForegroundTaskPlatform extends FlutterForegroundTaskPlatform {
   @override
   void sendDataToTask(Object data) {
     sentToTask.add(data);
+    if (stopping) {
+      stopping = false;
+      running = false;
+      return;
+    }
     if (droppedMessages > 0) { droppedMessages--; return; }
     if (data is Map && data['requestId'] != null) {
       FlutterForegroundTask.sendDataToMain({'ack': data['requestId']});
@@ -100,7 +106,10 @@ void main() {
     await store.startAttempt('interrupted');
     await enqueue('queued');
     expect(await BackgroundTasks.recoverStaleTasks(store), isTrue);
-    final drained = BackgroundTasks.changes.asyncMap((_) => store.tasks()).firstWhere(
+    final drained = BackgroundTasks.changes.asyncMap((id) {
+      expect(id, 'queued');
+      return store.tasks();
+    }).firstWhere(
       (tasks) => tasks.any((task) => task.id == 'queued' && task.status == TaskStatus.error),
     );
     await BackgroundTasks.resumeQueue(store);
@@ -133,6 +142,23 @@ void main() {
       'com.dinosaur.imagegen.generation_running_large_icon',
     );
     expect(fake.sentToTask.single, containsPair('command', BackgroundTasks.drainCommand));
+  });
+
+  test('并发唤醒只启动一次服务，分别确认两次排队', () async {
+    final results = await Future.wait([BackgroundTasks.start(), BackgroundTasks.start()]);
+    expect(results.every((result) => result.started), isTrue);
+    expect(fake.startCount, 1);
+    expect(fake.sentToTask.map((m) => (m as Map)['requestId']).toSet(), hasLength(2));
+  });
+
+  test('恢复队列碰到旧服务停机，重启后用同一请求确认', () async {
+    await enqueue('t1');
+    fake.running = true;
+    fake.stopping = true;
+    await BackgroundTasks.resumeQueue(store);
+    expect(fake.startCount, 1);
+    expect(fake.sentToTask, hasLength(2));
+    expect(fake.sentToTask.first, fake.sentToTask.last);
   });
 
   test('启动失败返回可解释状态且任务仍留在队列', () async {

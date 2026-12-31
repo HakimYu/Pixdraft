@@ -27,27 +27,36 @@ class BackgroundTaskHandler extends TaskHandler {
   BackgroundTaskHandler.inProcess(StudioStore store, this._processChanges)
     : _store = store;
 
-  final void Function(Map<String, Uint8List>)? _processChanges;
-  Future<void>? _preparingProcess;
+  final ValueChanged<Object>? _processChanges;
+  Future<void>? _preparing;
 
-  Future<void> startInProcess() async {
-    final pending = _preparingProcess ??= _prepareInProcess();
+  final _requests = <String>{};
+
+  Future<void> startInProcess() => _schedule();
+
+  Future<void> _schedule() async {
+    // 插件刷新期间也占用服务，不能让空闲检测越过接管窗口。
+    final pending = _preparing ??= _prepareRunner();
     try {
       await pending;
     } finally {
-      if (identical(_preparingProcess, pending)) _preparingProcess = null;
+      if (identical(_preparing, pending)) _preparing = null;
     }
-    unawaited(_drain());
+    if (_stopping || _runner == null) throw StateError('后台服务已停止');
+    final accepted = Completer<void>();
+    unawaited(_drain(accepted: accepted));
+    await accepted.future;
   }
 
-  Future<void> _prepareInProcess() async {
+  Future<void> _prepareRunner() async {
     final store = _store!;
     if (_runner != null) {
       await _refreshPlugins(store);
       return;
     }
     _pluginStamp = await _stamp(store);
-    _runner = await _buildRunner(store)..addListener(_notifyUi);
+    _runner = await _buildRunner(store);
+    _listen(_runner!);
   }
 
   Future<void> cancelInProcess(String? taskId) => _cancel(taskId);
@@ -61,7 +70,7 @@ class BackgroundTaskHandler extends TaskHandler {
        _runner = runner,
        _processChanges = null {
     // 注入的测试 runner 也要推通知，否则标题和按钮状态永远不更新。
-    runner.addListener(_notifyUi);
+    _listen(runner);
     if (finished != null) _finished = finished;
   }
   StudioStore? _store;
@@ -71,7 +80,6 @@ class BackgroundTaskHandler extends TaskHandler {
   int? _notificationCount;
   bool _stopping = false;
   bool _checkingIdle = false;
-  bool _flushed = false;
   Future<void> Function(int done, int failed) _finished = _sendFinished;
 
   static Future<void> _sendFinished(int done, int failed) =>
@@ -79,27 +87,28 @@ class BackgroundTaskHandler extends TaskHandler {
 
   @override
   Future<void> onStart(DateTime timestamp, TaskStarter starter) async {
-    final StudioStore store;
     try {
-      store = _store ?? await StudioStore.open();
-      if (_store == null) await store.recoverInterrupted();
+      final store = _store ?? await StudioStore.open();
+      // 已中断的任务不会再进入 drain，必须在恢复事务提交后单独通知前台。
+      if (_runner == null || _runner!.activeTaskIds.isEmpty) {
+        for (final id in await store.recoverInterrupted()) {
+          _sendChange(id);
+        }
+      }
+      _pluginStamp = await _stamp(store);
+      final runner = _runner ?? await _buildRunner(store);
+      if (_stopping) return;
+      _store = store;
+      if (_runner == null) {
+        _listen(runner);
+        _runner = runner;
+      }
     } catch (error) {
-      // 打不开数据库时直接停服务，避免留下一个永远处理不了任务的常驻通知。
-      debugPrint('后台任务初始化失败: $error');
-      unawaited(FlutterForegroundTask.stopService());
+      _stopping = true;
+      debugPrint('后台任务初始化失败: ${error.runtimeType}');
+      await FlutterForegroundTask.stopService();
       return;
     }
-    _store = store;
-    final runner = _runner ?? await _buildRunner(store);
-    if (!identical(runner, _runner)) {
-      // runner 每次状态变化都通知 UI 重新查询，后台不维护第二份任务状态。
-      runner.addListener(_notifyUi);
-      _runner = runner;
-    }
-    // 注入的 runner 也要记下插件戳，否则第一条 drain 命令就会误判插件变动。
-    _pluginStamp ??= await _stamp(store);
-    _flushed = false;
-    // 注入的测试 runner 同样要跑，否则后台不会处理已有排队任务。
     await _drain();
   }
 
@@ -143,9 +152,11 @@ class BackgroundTaskHandler extends TaskHandler {
       next.dispose();
       return;
     }
+    next.startedAttempts.addAll(runner.startedAttempts);
     final previous = runner.client;
+    runner.onPreviewChanged = null;
     runner.removeListener(_notifyUi);
-    next.addListener(_notifyUi);
+    _listen(next);
     _runner = next;
     _pluginStamp = stamp;
     runner.dispose();
@@ -157,13 +168,26 @@ class BackgroundTaskHandler extends TaskHandler {
     if (data is! Map) return;
     final command = data['command'];
     if (command == BackgroundTasks.drainCommand) {
-      final store = _store;
-      if (_stopping || _runner == null || store == null) return;
-      unawaited(_refreshPlugins(store).then((_) => _drain()));
-      if (data['requestId'] is String)
-        FlutterForegroundTask.sendDataToMain({'ack': data['requestId']});
+      if (_stopping || _runner == null || _store == null) return;
+      final id = data['requestId'];
+      unawaited(_accept(id is String ? id : null));
     } else if (command == BackgroundTasks.cancelCommand) {
       unawaited(_cancel(data['taskId'] as String?));
+    }
+  }
+
+  Future<void> _accept(String? requestId) async {
+    if (requestId != null && !_requests.add(requestId)) return;
+    try {
+      await _schedule();
+      if (!_stopping && requestId != null) {
+        FlutterForegroundTask.sendDataToMain({'ack': requestId});
+      }
+    } on Object catch (error) {
+      // 未接管的消息不确认；主进程仍可用原 requestId 重投。
+      debugPrint('后台接管失败: ${error.runtimeType}');
+    } finally {
+      _requests.remove(requestId);
     }
   }
 
@@ -174,12 +198,20 @@ class BackgroundTaskHandler extends TaskHandler {
 
   @override
   void onRepeatEvent(DateTime timestamp) {
-    if (_drains == 0 && !_stopping) unawaited(_drain());
+    if (!_busy && !_stopping && !_checkingIdle) unawaited(_drain());
   }
 
   @override
   Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {
-    _runner?.removeListener(_notifyUi);
+    _stopping = true;
+    final runner = _runner;
+    if (runner != null) {
+      runner.onPreviewChanged = null;
+      runner.removeListener(_notifyUi);
+      for (final id in runner.previews.keys) {
+        _sendPreview(id, null);
+      }
+    }
     // 故意不 close store：sqflite 在进程内按路径共享数据库句柄，这里关闭会连带
     // 打断 UI isolate 的读写；引用随 engine 一起释放即可。
     _runner = null;
@@ -187,19 +219,24 @@ class BackgroundTaskHandler extends TaskHandler {
   }
 
   /// 每次提交都立即调度；等待中的 drain 不阻塞后来提交的任务。
-  Future<void> _drain() async {
+  Future<void> _drain({Completer<void>? accepted}) async {
     final runner = _runner;
     if (runner == null || _stopping) return;
     _drains++;
     try {
-      await runner.drain();
-    } on Object catch (error) {
-      debugPrint('后台任务执行异常: $error');
+      await runner.drain(onScheduled: () => accepted?.complete());
+    } on Object catch (error, stack) {
+      if (accepted != null && !accepted.isCompleted) {
+        accepted.completeError(error, stack);
+      }
+      debugPrint('后台任务执行异常: ${error.runtimeType}');
     } finally {
       _drains--;
     }
-    if (_processChanges == null) await _stopWhenIdle();
+    if (_processChanges == null && !_busy) await _stopWhenIdle();
   }
+
+  bool get _busy => _preparing != null || _drains != 0;
 
   /// 队列排空后自行停止服务，避免长期占用通知和唤醒锁。
   Future<void> _stopWhenIdle() async {
@@ -209,13 +246,16 @@ class BackgroundTaskHandler extends TaskHandler {
       await Future<void>.delayed(const Duration(seconds: 2));
       final store = _store;
       final runner = _runner;
-      if (_drains != 0 || store == null || runner == null) return;
+      if (_busy || _stopping || store == null || runner == null) return;
       final tasks = await store.db.query(
         'tasks',
         columns: ['status', 'deleted_at'],
         where: "status IN ('queued', 'running')",
       );
-      if (_drains != 0 || runner.activeTaskIds.isNotEmpty) return;
+      if (_busy || _stopping || !identical(_runner, runner) ||
+          runner.activeTaskIds.isNotEmpty) {
+        return;
+      }
       if (tasks.any(
         (task) => task['deleted_at'] == null && task['status'] == 'queued',
       )) {
@@ -225,13 +265,14 @@ class BackgroundTaskHandler extends TaskHandler {
       if (tasks.any((task) => task['status'] == 'running')) return;
       // 从此刻开始拒绝确认新 drain；UI 会等服务停下后重新启动并握手。
       _stopping = true;
-      if (!_flushed) {
-        _flushed = true;
-        // 必须在停服前 await，引擎销毁会中断未完成的 Dart 任务。
-        await _flushFinished();
-      }
+      await _flushFinished();
+      if (_runner == null) return;
       final result = await FlutterForegroundTask.stopService();
-      if (result is ServiceRequestFailure) _stopping = false;
+      if (result is ServiceRequestFailure && _runner != null) {
+        _stopping = false;
+      }
+    } on Object catch (error) {
+      debugPrint('后台空闲检查失败: ${error.runtimeType}');
     } finally {
       _checkingIdle = false;
     }
@@ -264,8 +305,10 @@ class BackgroundTaskHandler extends TaskHandler {
             ['error', 'partialError'].contains(tasks.single['status']))
           failedTasks.add(id);
       }
-      if (done + failedTasks.length > 0)
+      if (done + failedTasks.length > 0) {
         await _finished(done, failedTasks.length);
+      }
+      _runner?.startedAttempts.clear();
     } on Object catch (error) {
       debugPrint('完成提醒失败: $error');
     }
@@ -286,12 +329,30 @@ class BackgroundTaskHandler extends TaskHandler {
     await Future.wait(targets.map(runner.cancel));
   }
 
+  void _listen(TaskRunner runner) {
+    runner.addListener(_notifyUi);
+    runner.onPreviewChanged = (id) => _sendPreview(id, runner.previews[id]);
+  }
+
+  // sendDataToMain 直连 SendPort，可以传 Uint8List，无需 Base64。
+  void _sendPreview(String id, Uint8List? bytes) {
+    (_processChanges ?? FlutterForegroundTask.sendDataToMain)({
+      'type': 'preview',
+      'taskId': id,
+      'bytes': bytes,
+    });
+  }
+
+  void _sendChange(String? id) {
+    (_processChanges ?? FlutterForegroundTask.sendDataToMain)({
+      'type': 'changed',
+      'taskId': id,
+    });
+  }
+
   void _notifyUi() {
-    final changes = _processChanges;
-    if (changes != null) {
-      changes(_runner?.previews ?? const {});
-      return;
-    }
+    _sendChange(_runner?.lastChangedTaskId);
+    if (_processChanges != null) return;
     final count = _runner?.activeTaskIds.length ?? 0;
     if (!_stopping && count != _notificationCount) {
       _notificationCount = count;
@@ -308,15 +369,6 @@ class BackgroundTaskHandler extends TaskHandler {
         ),
       );
     }
-    // UI isolate 不在时 sendDataToMain 是空操作。
-    FlutterForegroundTask.sendDataToMain({
-      'type': 'changed',
-      'previews':
-          _runner?.previews.map(
-            (id, bytes) => MapEntry(id, base64Encode(bytes)),
-          ) ??
-          <String, String>{},
-    });
   }
 }
 

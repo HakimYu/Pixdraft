@@ -9,6 +9,25 @@ import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/models/models.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+class _TransactionProbe implements Database {
+  _TransactionProbe(this.db);
+  final Database db;
+  final times = <Duration>[];
+
+  @override
+  Future<T> transaction<T>(Future<T> Function(Transaction) action, {bool? exclusive}) async {
+    final timer = Stopwatch()..start();
+    try {
+      return await db.transaction(action, exclusive: exclusive);
+    } finally {
+      times.add(timer.elapsed);
+    }
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   FlutterSecureStorage.setMockInitialValues({});
@@ -23,6 +42,24 @@ void main() {
   tearDown(() async {
     await store.close();
     await directory.delete(recursive: true);
+  });
+
+  test('图库偏好按点击顺序落盘，关闭后重开可恢复且不通知任务刷新', () async {
+    var refreshes = 0;
+    store.addListener(() => refreshes++);
+    expect(await store.readGalleryLayout(), isNull);
+    await store.saveSetting('gallery', {'layout': 2});
+    expect(await store.readGalleryLayout(), isNull);
+    final writes = Future.wait([
+      store.saveGalleryLayout('masonry'),
+      store.saveGalleryLayout('grid'),
+      store.saveGalleryLayout('history'),
+    ]);
+    await store.close();
+    await writes;
+    expect(refreshes, 0);
+    store = await StudioStore.open(factory: databaseFactoryFfi, directory: directory);
+    expect(await store.readGalleryLayout(), 'history');
   });
 
   test('供应商配置持久化且快照没有凭据字段', () async {
@@ -176,6 +213,60 @@ void main() {
     await expectLater(store.purgeTask('running'), throwsStateError);
     expect((await store.tasks()).map((t) => t.id), contains('running'));
   });
+  test('2000 条批量操作跨分段整组校验，写入回滚后可重试，每次成功只通知一次', () async {
+    final ids = {for (var i = 0; i < 2000; i++) 'item-$i'};
+    final batch = store.db.batch();
+    for (final id in ids) {
+      batch.insert('tasks', {
+        'id': id,
+        'input': jsonEncode(GenerationInput(taskId: id, provider: provider,
+            prompt: '画面 $id', params: const GenerationParams()).toJson()),
+        'created_at': '2026-01-01T00:00:00Z',
+        'status': id == ids.last ? 'running' : 'done',
+      });
+    }
+    await batch.commit(noResult: true);
+    final probe = _TransactionProbe(store.db);
+    final measured = StudioStore(probe, directory);
+    final changes = <Set<String>?>[];
+    measured.addListener(() => changes.add(measured.changedTaskIds));
+    final trash = {'deleted_at': '2026-01-02T00:00:00Z'};
+    await expectLater(measured.updateTasks(ids, trash), throwsStateError);
+    expect((await store.task(ids.first))!.deletedAt, isNull);
+    await store.updateTask(ids.last, {'status': 'done'});
+    await store.db.execute("""
+      CREATE TEMP TRIGGER fail_last BEFORE UPDATE ON tasks
+      WHEN NEW.id = 'item-1999' BEGIN SELECT RAISE(ABORT, 'write failed'); END
+    """);
+    await expectLater(measured.updateTasks(ids, trash), throwsA(isA<DatabaseException>()));
+    expect((await store.task(ids.first))!.deletedAt, isNull);
+    expect(changes, isEmpty);
+    await store.db.execute('DROP TRIGGER fail_last');
+    probe.times.clear();
+    final timer = Stopwatch()..start();
+    expect(await measured.tasks(), hasLength(ids.length));
+    final read = timer.elapsed;
+    await measured.updateTasks(ids, trash);
+    expect(measured.changedTaskIds, isNull);
+    expect(changes.single, ids);
+    expect(probe.times, hasLength(2));
+    final deleted = await store.tasksByIds(ids);
+    expect(deleted, hasLength(ids.length));
+    expect(deleted.every((t) => t.deletedAt != null), isTrue);
+    await measured.updateTasks(ids, {'deleted_at': null});
+    expect(changes, [ids, ids]);
+    expect(probe.times, hasLength(3));
+    final times = probe.times.map((t) => t.inMicroseconds).toList();
+    // ignore: avoid_print
+    print('2000 tasks (µs) read incl. decode=${read.inMicroseconds}; transactions read/trash/restore=$times');
+    await expectLater(measured.purgeTasks(ids), throwsStateError);
+    expect((await store.task(ids.first))!.deletedAt, isNull);
+    await measured.updateTasks(ids, trash);
+    await measured.purgeTasks(ids);
+    expect(changes, [ids, ids, ids, ids]);
+    expect(await store.tasks(), isEmpty);
+  });
+
   test('批量读取按任务分组并保持尝试和位置顺序，队列不加载历史输出', () async {
     final red = await store.saveAsset(await solidPng(const ui.Color(0xFFFF0000)), 'image/png');
     final blue = await store.saveAsset(await solidPng(const ui.Color(0xFF0000FF)), 'image/png');
