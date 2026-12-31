@@ -126,6 +126,9 @@ class _TaskCenterState extends State<TaskCenter> {
     final active = group == _Group.active;
     final issue = group == _Group.issues;
     final params = task.input.params;
+    final count = active && task.outputs.isNotEmpty
+        ? '已保存 ${task.outputs.length} 张'
+        : '${params.count} 张';
     final color = issue
         ? colors.error
         : active
@@ -195,7 +198,7 @@ class _TaskCenterState extends State<TaskCenter> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          '${task.input.provider.name} · ${params.size == 'auto' ? '自动尺寸' : params.size} · ${params.count} 张',
+                          '${task.input.provider.name} · ${params.size == 'auto' ? '自动尺寸' : params.size} · $count',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.bodySmall,

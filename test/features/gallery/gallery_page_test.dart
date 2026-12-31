@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -10,16 +11,91 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:image_gen/platform/background_tasks.dart';
 import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/features/editor/editor_export.dart';
+import 'package:image_gen/features/create/create_page.dart';
 import 'package:image_gen/features/gallery/gallery_page.dart';
 import 'package:image_gen/features/gallery/image_preview.dart';
 import 'package:image_gen/features/gallery/masonry_layout.dart';
 import 'package:image_gen/models/models.dart';
 import 'package:image_gen/features/studio_image.dart';
-import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:image_gen/platform/background_worker.dart';
+import 'package:image_gen/tasks/task_runner.dart';
 
 class _UnusedDatabase implements Database {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _LiveStore extends StudioStore {
+  _LiveStore(super.db, super.root);
+
+  int fullReads = 0;
+  final reads = <Set<String>>[];
+  Completer<void>? holdSnapshot;
+  Completer<void>? holdChange;
+
+  @override
+  Future<String?> apiKey(String id, {String? baseUrl}) async => 'test-only';
+
+  @override
+  Future<List<StudioTask>> tasks() async {
+    fullReads++;
+    final snapshot = await super.tasks();
+    if (holdSnapshot case final gate?) await gate.future;
+    return snapshot;
+  }
+
+  @override
+  Future<List<StudioTask>> tasksByIds(Set<String> ids) async {
+    reads.add(Set.of(ids));
+    final rows = await super.tasksByIds(ids);
+    if (holdChange case final gate?) await gate.future;
+    return rows;
+  }
+}
+
+final class _PickedImage extends PlatformFile {
+  _PickedImage(this.bytes);
+  final Uint8List bytes;
+  @override
+  Future<int> length() async => bytes.length;
+  @override
+  Future<Uint8List> readAsBytes() async => bytes;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ImagePicker extends FilePickerPlatform {
+  _ImagePicker(this.image);
+  final PlatformFile image;
+  @override
+  Future<List<PlatformFile>> pickFiles({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async => [image];
+}
+
+class _HeldClient implements GenerationClient {
+  final events = StreamController<GenerationEvent>();
+  final started = Completer<void>();
+
+  @override
+  Stream<GenerationEvent> generate(GenerationInput input, String apiKey) {
+    started.complete();
+    return events.stream;
+  }
+
+  @override
+  void cancel(String taskId) {}
 }
 
 class _FakeStore extends StudioStore {
@@ -279,10 +355,13 @@ Future<void> _paintSample(Directory root, String name, Color color, Size size) a
   picture.dispose();
 }
 
-Future<void> _decodeSamples(WidgetTester tester, Directory root, List<String> ids) async {
+Future<void> _decodeSamples(WidgetTester tester, Directory root, List<String> ids) =>
+    _decodeFiles(tester, [for (final id in ids) File('${root.path}/${_asset(id).path}')]);
+
+Future<void> _decodeFiles(WidgetTester tester, List<File> files) async {
   await tester.runAsync(() async {
-    for (final id in ids) {
-      final image = FileImage(File('${root.path}/${_asset(id).path}'));
+    for (final file in files) {
+      final image = FileImage(file);
       for (final provider in [
         for (final side in [64, 128, 192])
           ResizeImage(image, width: side, height: side, policy: ResizeImagePolicy.fit),
@@ -321,6 +400,352 @@ void _tallView(WidgetTester tester) {
 void main() {
   late Directory root;
   TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+
+  Uint8List sample(String name) => File('${root.path}/${_asset(name).path}').readAsBytesSync();
+
+  Future<_LiveStore> openLocal(WidgetTester tester) async {
+    final store = (await tester.runAsync(() async {
+      final dir = await root.createTemp('live-');
+      final opened = await StudioStore.open(factory: databaseFactoryFfiNoIsolate, directory: dir);
+      return _LiveStore(opened.db, dir);
+    }))!;
+    addTearDown(store.close);
+    return store;
+  }
+
+  testWidgets('Android 生成中切回，按窗口与 metrics 恢复输入和抽屉占位', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 850);
+    addTearDown(tester.view.reset);
+    final store = await openLocal(tester);
+    await store.saveProvider(_provider);
+    await store.enqueue(_task('running', prompt: '晨雾').input);
+    await store.startAttempt('running');
+    const ime = MethodChannel('image_gen/ime');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var visible = true;
+    messenger.setMockMethodCallHandler(ime, (call) async {
+      expect(call.method, 'isVisible');
+      return visible;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(ime, null));
+    await tester.pumpWidget(RepaintBoundary(key: _evidenceKey, child: MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(fontFamily: _evidenceFont == null ? null : 'Evidence'),
+      home: CreatePage(
+        store: store, submit: (_) async {}, retry: (_) async {}, cancel: (_) async {},
+        openSettings: () {}, openProviders: () {},
+      ),
+    )));
+    Future<void> paint() async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pump();
+    }
+    final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+    void away() {
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.paused);
+    }
+    void resume() {
+      lifecycle(AppLifecycleState.hidden);
+      lifecycle(AppLifecycleState.inactive);
+      lifecycle(AppLifecycleState.resumed);
+      store.refresh();
+    }
+    const keyboard = FakeViewPadding(bottom: 284);
+    const closed = FakeViewPadding();
+    final prompt = find.byKey(const ValueKey('generation-prompt'));
+    final header = find.byKey(const ValueKey('open-composer'));
+    final sheet = find.byKey(const ValueKey('persistent-composer'));
+    final gallery = find.byKey(const ValueKey('gallery-results'));
+    void check(double bottom, double extent) {
+      final controller = tester.widget<DraggableScrollableSheet>(sheet).controller!;
+      expect(controller.size, closeTo(extent, .001));
+      expect(tester.getBottomLeft(sheet).dy, closeTo(bottom, 1));
+      expect(tester.getBottomLeft(gallery).dy, closeTo(tester.getTopLeft(header).dy, 1));
+      expect(tester.takeException(), isNull);
+    }
+    await paint();
+    expect(find.byTooltip('停止生成'), findsOneWidget);
+    final collapsed = tester.widget<DraggableScrollableSheet>(sheet).minChildSize;
+    final searchBox = find.widgetWithIcon(TextField, Icons.search);
+    await tester.enterText(searchBox, '晨雾');
+    tester.view.viewInsets = keyboard;
+    await paint();
+    check(566, tester.widget<DraggableScrollableSheet>(sheet).minChildSize);
+    away();
+    tester.view.viewInsets = closed;
+    resume();
+    await paint();
+    check(850, collapsed);
+    await tester.tap(find.byTooltip('清空搜索'));
+    await tester.tap(header);
+    await paint();
+    await tester.enterText(prompt, '云海与晨光');
+    tester.view.viewInsets = keyboard;
+    await paint();
+    check(566, .94);
+    await _saveFrame(tester, 'ime-open');
+    away();
+    resume();
+    await paint();
+    check(566, .94); // 系统仍显示键盘。
+    expect(tester.widget<TextField>(prompt).focusNode!.hasFocus, isTrue);
+    away();
+    visible = false;
+    resume();
+    await paint();
+    await _saveFrame(tester, 'ime-return');
+    check(850, .94); // 窗口已隐藏，Flutter 的旧 inset 尚未归零。
+    tester.view.viewInsets = closed;
+    await paint();
+    check(850, .94);
+    expect((await store.readDraft()).draft?['prompt'], '云海与晨光');
+    await tester.tap(prompt);
+    await tester.enterText(prompt, '云海与晨光，远山');
+    tester.view.viewInsets = keyboard;
+    await paint();
+    check(566, .94);
+    away();
+    tester.view.viewInsets = closed; // metrics 先于 resumed。
+    resume();
+    await paint();
+    check(850, .94);
+    expect(tester.widget<TextField>(prompt).controller!.text, '云海与晨光，远山');
+    tester.widget<DraggableScrollableSheet>(sheet).controller!.jumpTo(.5);
+    await paint();
+    final search = find.widgetWithIcon(TextField, Icons.search);
+    await tester.enterText(search, '晨雾');
+    tester.view.viewInsets = keyboard;
+    visible = true;
+    await paint();
+    away();
+    resume();
+    await paint();
+    check(566, .5);
+    tester.view.viewInsets = closed;
+    await paint();
+    check(850, .5);
+    expect(find.byTooltip('停止生成'), findsOneWidget);
+    await _saveFrame(tester, 'ime-search');
+    await tester.tap(find.byTooltip('清空搜索'));
+    await tester.tap(header);
+    await paint();
+    await tester.enterText(prompt, '继续输入');
+    expect(tester.widget<TextField>(prompt).controller!.text, '继续输入');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets('恢复全量快照尚未返回时，SQLite 导入、批量移除和撤销不被旧快照卡住或覆盖', (tester) async {
+    _tallView(tester);
+    final store = await openLocal(tester);
+    final asset = (await tester.runAsync(() => store.saveAsset(sample('mist'), 'image/png')))!;
+    await store.importAsset(asset, _provider);
+    await store.importAsset(asset, _provider);
+    final old = (await store.tasks()).map((task) => task.id).toSet();
+    final changes = <Set<String>?>[];
+    store.addListener(() => changes.add(store.changedTaskIds));
+    await tester.pumpWidget(MaterialApp(home: GalleryPage(
+      store: store, reuse: (_) {}, retry: (_) async {}, cancel: (_) async {},
+    )));
+    await tester.pump();
+    expect(find.text('2 个任务'), findsOneWidget);
+    final gate = store.holdSnapshot = Completer<void>();
+    store.refresh();
+    await tester.pump();
+    await store.importAsset(asset, _provider);
+    final added = changes.last!.single;
+    await store.updateTasks(old, {'deleted_at': DateTime.now().toUtc().toIso8601String()});
+    await tester.pump();
+    await tester.pump();
+    expect(changes, [null, {added}, old]);
+    expect((await store.db.query('tasks', where: 'deleted_at IS NULL')).single['id'], added);
+    expect(find.text('1 个任务'), findsOneWidget);
+    expect(find.byKey(ValueKey('task-$added-card')), findsOneWidget);
+    gate.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('1 个任务'), findsOneWidget);
+    await store.updateTasks(old, {'deleted_at': null});
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('3 个任务'), findsOneWidget);
+    // 同 ID 的旧增量读取异常退出时，不能破坏较新的删除或卡住下一次通知。
+    final stale = store.holdChange = Completer<void>();
+    store.refreshTasks(old);
+    await tester.pump();
+    store.holdChange = null;
+    await store.updateTasks(old, {'deleted_at': DateTime.now().toUtc().toIso8601String()});
+    await tester.pump();
+    stale.completeError(StateError('过期的读取失败'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('读取作品失败，请重试'), findsNothing);
+    expect(find.text('1 个任务'), findsOneWidget);
+    await store.purgeTasks(old);
+    await tester.pump();
+    expect(await store.tasksByIds(old), isEmpty);
+    expect(store.fullReads, 3); // 一次查询旧 ID、初始加载、恢复快照。
+  });
+
+  testWidgets('独立 SQLite 前后台经服务端口逐张呈现，流未结束时历史和任务中心可导入、删除', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(860, 940);
+    addTearDown(tester.view.reset);
+    final store = await openLocal(tester);
+    final count = ValueNotifier(0);
+    late _HeldClient client;
+    late _LiveStore worker;
+    late TaskRunner runner;
+    late BackgroundTaskHandler handler;
+    late Future<void> running;
+    late ImageAsset imported;
+    late String old;
+    await tester.runAsync(() async {
+      final db = await StudioStore.open(factory: databaseFactoryFfi, directory: store.root);
+      client = _HeldClient();
+      worker = _LiveStore(db.db, store.root);
+      await worker.saveProvider(_provider);
+      imported = await worker.saveAsset(sample('ember'), 'image/png');
+      await worker.importAsset(imported, _provider);
+      old = (await worker.tasks()).single.id;
+      await worker.enqueue(GenerationInput(
+        taskId: 'live', provider: _provider, prompt: '山间薄雾',
+        params: const GenerationParams(count: 2),
+      ));
+      await BackgroundTasks.init();
+      runner = TaskRunner(worker, client);
+      handler = BackgroundTaskHandler.forTesting(worker, runner);
+    });
+    await _decodeFiles(tester, [store.fileFor(imported)]);
+    final events = BackgroundTasks.changes.listen((id) => store.refresh(taskId: id));
+    addTearDown(() async {
+      await events.cancel();
+      await handler.onDestroy(DateTime.now(), false);
+      await client.events.close();
+      await running;
+      await worker.close();
+      BackgroundTasks.previews.clear();
+      count.dispose();
+    });
+    Widget page(bool center) => Expanded(child: GalleryPage(
+      title: center ? '任务中心' : '作品',
+      onBackToWorks: center ? () {} : null,
+      activeCount: center ? null : count,
+      store: store, reuse: (_) {}, retry: (_) async {}, cancel: runner.cancel,
+    ));
+    await tester.pumpWidget(RepaintBoundary(key: _evidenceKey, child: MaterialApp(
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(fontFamily: _evidenceFont == null ? null : 'Evidence'),
+      home: Row(children: [page(false), page(true)]),
+    )));
+    // 在同一 SendPort 发送标记，等之前的消息送达，绝不手动刷新前台。
+    Future<void> render() async {
+      await tester.runAsync(() async {
+        final delivered = Completer<void>();
+        void receive(Object data) {
+          if (data == 'barrier') delivered.complete();
+        }
+        FlutterForegroundTask.addTaskDataCallback(receive);
+        FlutterForegroundTask.sendDataToMain('barrier');
+        await delivered.future.timeout(const Duration(seconds: 3));
+        FlutterForegroundTask.removeTaskDataCallback(receive);
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump();
+    }
+    await tester.pump();
+    await tester.runAsync(() async {
+      running = runner.drain();
+      await client.started.future.timeout(const Duration(seconds: 5));
+      client.events.add(GenerationEvent('preview', bytes: sample('tide')));
+      await Future<void>.delayed(Duration.zero);
+    });
+    await render();
+    expect(count.value, 1);
+    expect(BackgroundTasks.previews.keys, ['live']);
+    expect(store.reads, [{'live'}, {'live'}]);
+    final history = find.byKey(const ValueKey('task-live-card'));
+    final queue = find.byKey(const ValueKey('queue-live'));
+    Future<void> output(String name) async {
+      await tester.runAsync(() async {
+        final attached = Completer<void>();
+        void saved() => attached.complete();
+        worker.addListener(saved);
+        client.events.add(GenerationEvent('image', key: name, bytes: sample(name)));
+        await attached.future.timeout(const Duration(seconds: 5));
+        worker.removeListener(saved);
+      });
+      final saved = (await store.task('live'))!.outputs.last;
+      await _decodeFiles(tester, [store.fileFor(saved)]);
+      await render();
+    }
+    await output('mist');
+    final first = (await store.task('live'))!;
+    expect(first.status, TaskStatus.running);
+    expect(first.outputs, hasLength(1));
+    expect(_thumbnail('live', first.outputs.single.id, 0), findsOneWidget);
+    expect(BackgroundTasks.previews, isEmpty);
+    for (final card in [history, queue]) {
+      final bitmap = find.descendant(of: card, matching: find.byType(RawImage));
+      expect(tester.widget<RawImage>(bitmap).image, isNotNull);
+      expect(find.descendant(of: card, matching: find.byType(LinearProgressIndicator)), findsOneWidget);
+    }
+    expect(find.text('进行中 1'), findsOneWidget);
+    expect(find.textContaining('已保存 1 张'), findsOneWidget);
+    await _saveFrame(tester, 'live-first');
+    final original = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = _ImagePicker(_PickedImage(sample('tide')));
+    addTearDown(() => FilePickerPlatform.instance = original);
+    final pick = tester.widget<IconButton>(find.widgetWithIcon(IconButton, Icons.add_photo_alternate_outlined)).onPressed!;
+    await tester.runAsync(() async {
+      final inserted = Completer<void>();
+      void saved() => inserted.complete();
+      store.addListener(saved);
+      pick();
+      await inserted.future.timeout(const Duration(seconds: 5));
+      store.removeListener(saved);
+    });
+    final asset = (await tester.runAsync(() async {
+      final added = (await store.db.query('tasks', where: 'id NOT IN (?,?)', whereArgs: [old, 'live'])).single;
+      return (await store.task(added['id'] as String))!.outputs.single;
+    }))!;
+    expect(asset.id, isNot(imported.id));
+    await _decodeFiles(tester, [store.fileFor(asset)]);
+    await render();
+    expect(find.text('全部 3'), findsOneWidget);
+    final oldCard = find.byKey(ValueKey('task-$old-card'));
+    await tester.tap(find.descendant(of: oldCard, matching: find.byTooltip('移入回收站')));
+    await render();
+    expect(oldCard, findsNothing);
+    expect(find.text('导入的图片'), findsNWidgets(2));
+    expect(find.text('全部 2'), findsOneWidget);
+    expect(find.text('2 个任务'), findsOneWidget);
+    expect((await store.task(old))!.deletedAt, isNotNull);
+    expect((await store.db.query('tasks', where: 'deleted_at IS NULL')), hasLength(2));
+    expect(count.value, 1);
+    await _saveFrame(tester, 'live-edits');
+    await output('fern');
+    expect(find.text('2 张'), findsOneWidget);
+    expect(find.textContaining('已保存 2 张'), findsOneWidget);
+    expect((await store.task('live'))!.status, TaskStatus.running);
+    await tester.runAsync(() async {
+      await client.events.close();
+      await running;
+    });
+    await render();
+    expect(find.text('进行中 0'), findsOneWidget);
+    expect(find.text('已结束 2'), findsOneWidget);
+    expect(count.value, 0);
+    expect((await store.task('live'))!.status, TaskStatus.done);
+    expect(store.fullReads, 2); // 两个独立视图各自只加载一次。
+    await _saveFrame(tester, 'live-settled');
+  });
 
   testWidgets('有作品也默认历史，三种视图按顺序显示、即时切换且不重读图库', (tester) async {
     tester.view.devicePixelRatio = 1;

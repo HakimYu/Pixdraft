@@ -265,6 +265,10 @@ class BackgroundTaskHandler extends TaskHandler {
       if (tasks.any((task) => task['status'] == 'running')) return;
       // 从此刻开始拒绝确认新 drain；UI 会等服务停下后重新启动并握手。
       _stopping = true;
+      // 停服前按本轮 ID 补一次终态，覆盖前台重绑定端口时漏收的最后一条消息。
+      for (final id in runner.startedAttempts.map((entry) => entry.$1).toSet()) {
+        _sendChange(id);
+      }
       await _flushFinished();
       if (_runner == null) return;
       final result = await FlutterForegroundTask.stopService();

@@ -9,6 +9,8 @@ import android.content.Intent
 import android.os.Build
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -20,8 +22,23 @@ class MainActivity : FlutterActivity() {
     private val mediaExecutor = Executors.newSingleThreadExecutor()
     private var pendingBackup: Pair<List<String>, MethodChannel.Result>? = null
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 从选择器或其他应用返回后，让 FlutterView 重新接收当前窗口的 IME 边距。
+        if (hasFocus) window.decorView.requestApplyInsets()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "image_gen/ime")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "isVisible") {
+                    val insets = ViewCompat.getRootWindowInsets(window.decorView)
+                    result.success(insets?.isVisible(WindowInsetsCompat.Type.ime()))
+                } else {
+                    result.notImplemented()
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "image_gen/update")
             .setMethodCallHandler { call, result ->
                 if (call.method != "openApk") {

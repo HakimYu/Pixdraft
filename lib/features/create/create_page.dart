@@ -163,13 +163,26 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
   bool _loading = true, _submitting = false, _picking = false;
   String? _error;
   final _sheet = DraggableScrollableController();
+  final _panelExtent = ValueNotifier<double?>(null);
   double _minimumExtent = .16, _sheetHeight = 600;
   late bool _canCollapse = widget.seed != null;
   bool _tasksOpen = false;
   final _activeCount = ValueNotifier(0);
+  static const _ime = MethodChannel('image_gen/ime');
+  int _imeRevision = 0;
+  bool _staleKeyboard = false;
 
   void _sheetChanged() {
+    // 键盘改变可用高度时，sheet 会在布局中同步替换 extent。
+    // 此时不能通知已完成布局的图库；新的最小高度由本轮布局直接计算。
+    if (WidgetsBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _sheet.isAttached) _sheetChanged();
+      });
+      return;
+    }
     final canCollapse = _sheet.size > _minimumExtent + .01;
+    _panelExtent.value = canCollapse ? _sheet.size : null;
     if (canCollapse != _canCollapse && mounted)
       setState(() => _canCollapse = canCollapse);
   }
@@ -422,11 +435,34 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _imeRevision++;
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
       _saveTimer?.cancel();
       unawaited(_save());
+    } else if (state == AppLifecycleState.resumed && !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        View.of(context).viewInsets.bottom > 0) {
+      unawaited(_checkKeyboard(_imeRevision));
     }
+  }
+
+  // 文本框保留焦点并不意味着键盘仍可见。只纠正恢复时系统已确认过期的底部占位。
+  Future<void> _checkKeyboard(int revision) async {
+    try {
+      final visible = await _ime.invokeMethod<bool>('isVisible');
+      if (!mounted || revision != _imeRevision || visible == null) return;
+      final stale = !visible;
+      if (_staleKeyboard != stale) setState(() => _staleKeyboard = stale);
+    } on PlatformException {
+      // 窗口不可用时以 Flutter 的下一次 metrics 为准。
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    _imeRevision++;
+    if (_staleKeyboard) setState(() => _staleKeyboard = false);
   }
 
   void _change(String key, dynamic value) {
@@ -626,6 +662,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
     _saveTimer?.cancel();
     unawaited(_save());
     _activeCount.dispose();
+    _panelExtent.dispose();
     _sheet.dispose();
     _promptFocus.dispose();
     _prompt.dispose();
@@ -635,6 +672,17 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     if (_loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    final media = MediaQuery.of(context);
+    return MediaQuery(
+      data: _staleKeyboard ? media.copyWith(
+        viewInsets: media.viewInsets.copyWith(bottom: 0),
+        padding: media.padding.copyWith(bottom: media.viewPadding.bottom),
+      ) : media,
+      child: _workspace(),
+    );
+  }
+
+  Widget _workspace() {
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = constraints.maxWidth >= 860;
@@ -695,11 +743,11 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                 // 让历史视口停在面板上方，滑块不会被展开的面板挡住。
                 composer: wide
                     ? null
-                    : ListenableBuilder(
-                        listenable: _sheet,
-                        builder: (_, _) => SizedBox(
-                          height:
-                              bottomInset + sheetHeight * (_sheet.isAttached ? _sheet.size : initialExtent),
+                    : ValueListenableBuilder(
+                        valueListenable: _panelExtent,
+                        builder: (_, extent, _) => SizedBox(
+                          height: bottomInset + sheetHeight *
+                              (_sheet.isAttached ? (extent ?? initialExtent).clamp(minimumExtent, .94) : initialExtent),
                         ),
                       ),
                 sidebar: wide
@@ -718,6 +766,15 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
                       child: LayoutBuilder(
                         builder: (context, constraints) {
                           _sheetHeight = constraints.maxHeight;
+                          // 拖动过的 sheet 会保留旧比例。仅跟随原本收起的最小档，不动半开或展开档。
+                          if (!_canCollapse && _sheet.isAttached && minimumExtent < _minimumExtent) {
+                            final previous = _minimumExtent;
+                            WidgetsBinding.instance.addPostFrameCallback((_) {
+                              if (mounted && _sheet.isAttached && !_canCollapse && _sheet.size == previous) {
+                                _sheet.jumpTo(_minimumExtent);
+                              }
+                            });
+                          }
                           _minimumExtent = minimumExtent;
                           return DraggableScrollableSheet(
                             key: const ValueKey('persistent-composer'),

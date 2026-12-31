@@ -35,6 +35,8 @@ class StudioStore extends ChangeNotifier {
       root == null ? 'studio.db' : '${root.path}/studio.db',
       options: OpenDatabaseOptions(
         version: 2,
+        // Android 两个 engine 共享原生句柄，重开时不能回滚另一个 engine 的事务。
+        rollbackActiveTransactionOnOpen: false,
         onUpgrade: (db, oldVersion, _) async {
           if (oldVersion < 2) {
             await db.execute('ALTER TABLE task_assets RENAME TO task_assets_v1');

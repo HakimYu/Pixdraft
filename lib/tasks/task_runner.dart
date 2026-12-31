@@ -273,7 +273,7 @@ class TaskRunner extends ChangeNotifier {
           Error.throwWithStackTrace(error, stack);
         })) {
           if (_cancelled.contains(id)) break;
-          if (event.kind == 'preview' && event.bytes != null) {
+          if (event.kind == 'preview' && event.bytes != null && saved == 0) {
             previews[id] = event.bytes!;
             _publishPreview(id);
           } else if (event.kind == 'image') {
@@ -322,6 +322,9 @@ class TaskRunner extends ChangeNotifier {
               break;
             saved++;
             savedPositions.add(outputPosition);
+            // Android 前台不共享这个 store。提交一张就通知，不等流关闭、下载清理或后处理。
+            _clearPreview(id);
+            _notifyTask(id);
             await store.db.delete(
               'settings',
               where: 'key = ?',

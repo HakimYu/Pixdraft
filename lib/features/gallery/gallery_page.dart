@@ -135,7 +135,10 @@ class _GalleryPageState extends State<GalleryPage> {
   bool get _pure => _layout != _Layout.history;
   MasonryLayout? _masonry;
   bool get _trash => widget.trash;
-  Future<void>? _reloadInFlight;
+  Future<void>? _scheduledRead;
+  int _readNumber = 0;
+  // 每次读取只记录它等待期间已经应用的更新，防止迟到快照覆盖增量（包括永久删除）。
+  final _newerIds = <int, Set<String>>{};
   bool _fullReloadRequested = false;
   final _pendingTasks = <String>{};
 
@@ -164,63 +167,80 @@ class _GalleryPageState extends State<GalleryPage> {
     } else {
       _pendingTasks.addAll(ids);
     }
-    return _reloadInFlight ??= Future.microtask(_readGallery);
+    return _scheduledRead ??= Future.microtask(_readGallery);
   }
 
   Future<void> _readGallery() async {
-    while (mounted && (_fullReloadRequested || _pendingTasks.isNotEmpty)) {
-      final full = _fullReloadRequested || _loading || _error != null;
-      _fullReloadRequested = false;
-      final ids = Set.of(_pendingTasks);
-      _pendingTasks.clear();
-      try {
-        final tasks = full ? await widget.store.tasks() : await _readChanges(ids);
-        final categories = full ? await widget.store.categories() : _categories;
-        if (!mounted) return;
-        setState(() {
-          final anchor = _historyAnchorTask;
-          final previous = anchor != null && (full || ids.contains(anchor))
-              ? _visible.indexWhere((t) => t.id == anchor)
-              : -1;
-          _tasks = tasks;
-          widget.activeCount?.value = tasks.where((t) => t.deletedAt == null && isActiveTask(t)).length;
-          if (full) {
-            _categories = categories;
-            _categoryNames = {
-              for (final c in categories) c['id'] as String: c['name'] as String,
-            };
-            _searchText.clear();
-          } else {
-            for (final id in ids) {
-              _searchText.remove(id);
-            }
-          }
-          _applyFilters(changed: full ? null : ids);
-          if (_selected.isNotEmpty) {
-            _selected.retainAll(tasks.where((t) => (t.deletedAt != null) == _trash).map((t) => t.id));
-          }
-          _loading = false;
-          _error = null;
-          // 删除跨轮返回的定位卡片时，保留邻近行作为零点，避免跳回首屏。
-          if (previous >= 0) {
-            final visible = _visible;
-            if (!visible.any((t) => t.id == anchor)) {
-              _historyAnchorTask = visible.isEmpty ? null : visible[previous.clamp(0, visible.length - 1)].id;
-            }
-          }
-        });
-      } catch (_) {
-        if (mounted) setState(() { _error = '读取作品失败，请重试'; _loading = false; });
+    // 同一轮通知合并一次查询。恢复快照可能仍在解码，不让它挡住新的单项读写。
+    _scheduledRead = null;
+    if (!mounted) return;
+    final full = _fullReloadRequested || _error != null;
+    _fullReloadRequested = false;
+    final ids = Set.of(_pendingTasks);
+    _pendingTasks.clear();
+    final revision = ++_readNumber;
+    final newer = _newerIds[revision] = {};
+    try {
+      final rows = full ? await widget.store.tasks() : await widget.store.tasksByIds(ids);
+      final categories = full ? await widget.store.categories() : _categories;
+      if (!mounted || !_newerIds.containsKey(revision)) return;
+      final List<StudioTask> tasks;
+      if (full) {
+        tasks = newer.isEmpty ? rows : _merge(rows, newer, _tasks);
+        _newerIds.removeWhere((number, _) => number < revision);
+      } else {
+        ids.removeAll(newer);
+        if (ids.isEmpty) return;
+        tasks = _merge(_tasks, ids, rows);
+        for (final entry in _newerIds.entries) {
+          if (entry.key < revision) entry.value.addAll(ids);
+        }
       }
+      setState(() {
+        final anchor = _historyAnchorTask;
+        final previous = anchor != null && (full || ids.contains(anchor))
+            ? _visible.indexWhere((t) => t.id == anchor)
+            : -1;
+        _tasks = tasks;
+        widget.activeCount?.value = tasks.where((t) => t.deletedAt == null && isActiveTask(t)).length;
+        if (full) {
+          _categories = categories;
+          _categoryNames = {
+            for (final c in categories) c['id'] as String: c['name'] as String,
+          };
+          _searchText.clear();
+        } else {
+          for (final id in ids) {
+            _searchText.remove(id);
+          }
+        }
+        _applyFilters(changed: full ? null : ids);
+        if (_selected.isNotEmpty) {
+          _selected.retainAll(tasks.where((t) => (t.deletedAt != null) == _trash).map((t) => t.id));
+        }
+        _loading = false;
+        if (full) _error = null;
+        // 删除跨轮返回的定位卡片时，保留邻近行作为零点，避免跳回首屏。
+        if (previous >= 0) {
+          final visible = _visible;
+          if (!visible.any((t) => t.id == anchor)) {
+            _historyAnchorTask = visible.isEmpty ? null : visible[previous.clamp(0, visible.length - 1)].id;
+          }
+        }
+      });
+    } catch (_) {
+      if (mounted && _newerIds.containsKey(revision) && (full || !newer.containsAll(ids))) {
+        setState(() { _error = '读取作品失败，请重试'; _loading = false; });
+      }
+    } finally {
+      _newerIds.remove(revision);
     }
-    _reloadInFlight = null;
   }
 
-  Future<List<StudioTask>> _readChanges(Set<String> ids) async {
-    final changes = await widget.store.tasksByIds(ids);
-    final updates = {for (final task in changes) task.id: task};
+  List<StudioTask> _merge(List<StudioTask> base, Set<String> ids, List<StudioTask> changes) {
+    final updates = {for (final task in changes) if (ids.contains(task.id)) task.id: task};
     final tasks = <StudioTask>[];
-    for (final old in _tasks) {
+    for (final old in base) {
       if (!ids.contains(old.id)) {
         tasks.add(old);
       } else if (updates.remove(old.id) case final updated?) {
@@ -389,9 +409,9 @@ class _GalleryPageState extends State<GalleryPage> {
       onCancel: (task) => _act(() => widget.cancel(task.id)),
       onRetry: _retryTask,
       preview: (task) {
+        if (task.outputs.isNotEmpty) return previewThumbnail(widget.store, task.outputs.first, fit: BoxFit.cover);
         if (isActiveTask(task)) return _TaskPreview(key: ValueKey(task.id), id: task.id);
-        if (task.outputs.isEmpty) return const Icon(Icons.image_not_supported_outlined);
-        return previewThumbnail(widget.store, task.outputs.first, fit: BoxFit.cover);
+        return const Icon(Icons.image_not_supported_outlined);
       },
     );
   }
@@ -1384,7 +1404,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
     final active = isActiveTask(task);
     final info = <Widget>[
       if (active) const LinearProgressIndicator(),
-      if (active) _TaskPreview(key: ValueKey(task.id), id: task.id, detail: true),
+      if (active && task.outputs.isEmpty) _TaskPreview(key: ValueKey(task.id), id: task.id, detail: true),
       SelectableText(task.input.prompt, style: Theme.of(context).textTheme.titleMedium),
       const SizedBox(height: 12),
       Text('${task.input.provider.name} · ${task.input.params.size} · ${task.input.params.quality} · ${task.input.params.format}'),

@@ -434,6 +434,43 @@ void main() {
     await handler.onDestroy(DateTime.now(), false);
   });
 
+  test('前台漏收部分失败终态后，停服前按本轮 ID 补发', () async {
+    FlutterForegroundTaskPlatform.instance = _Platform();
+    await BackgroundTasks.init();
+    await enqueue('partial');
+    final handler = BackgroundTaskHandler.forTesting(store, runner, finished: (_, _) async {});
+    final running = handler.onStart(DateTime.now(), TaskStarter.developer);
+    await client.waitFor('partial');
+    final saved = BackgroundTasks.changes.firstWhere((id) => id == 'partial');
+    client.events['partial']!.add(GenerationEvent('image', bytes: image));
+    await saved.timeout(const Duration(seconds: 3));
+    final finished = Completer<void>();
+    void ended() {
+      if (runner.activeTaskIds.isEmpty) finished.complete();
+    }
+    runner.addListener(ended);
+    client.events['partial']!.addError(const FormatException('流中断'));
+    await client.events['partial']!.close();
+    await finished.future.timeout(const Duration(seconds: 3));
+    runner.removeListener(ended);
+    // 用同一端口的标记确认终态已经过去，再接入前台。
+    final delivered = Completer<void>();
+    void receive(Object data) {
+      if (data == 'barrier') delivered.complete();
+    }
+    FlutterForegroundTask.addTaskDataCallback(receive);
+    FlutterForegroundTask.sendDataToMain('barrier');
+    await delivered.future.timeout(const Duration(seconds: 3));
+    FlutterForegroundTask.removeTaskDataCallback(receive);
+    final replay = BackgroundTasks.changes.first;
+    expect(await replay.timeout(const Duration(seconds: 4)), 'partial');
+    final task = (await store.task('partial'))!;
+    expect(task.status, TaskStatus.partialError);
+    expect(task.outputs, hasLength(1));
+    await running;
+    await handler.onDestroy(DateTime.now(), false);
+  });
+
   test('排空后只按本次完成的任务发出完成提醒', () async {
     FlutterForegroundTaskPlatform.instance = _Platform();
     final notes = <String>[];

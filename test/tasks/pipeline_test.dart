@@ -135,9 +135,10 @@ class ChainProcessor implements ImageProcessorExtension {
   }
 }
 
-/// 卡在预处理里，用来验证取消后不会再发出收费请求。
+/// 控制处理完成时机，检查处理期间的状态和取消。
 class BlockingProcessor implements ImageProcessorExtension {
   final gate = Completer<void>();
+  final entered = Completer<void>();
   int calls = 0;
 
   @override
@@ -155,6 +156,7 @@ class BlockingProcessor implements ImageProcessorExtension {
     ProcessingContext context,
   ) async {
     calls++;
+    entered.complete();
     await gate.future;
     final bytes = await context.readImage(image);
     final svg = utf8.encode(
@@ -418,6 +420,39 @@ void main() {
       (t) => t.input.provider.id == 'local.test',
     );
     expect(derived, hasLength(4));
+  });
+
+  test('后处理未结束时原图已通知，取消只停止余下步骤', () async {
+    final blocked = BlockingProcessor();
+    final registry = PluginRegistry.forTesting(
+      store: store,
+      providers: [StubProvider()],
+      processors: [blocked],
+    );
+    addTearDown(registry.dispose);
+    final local = TaskRunner(store, client, plugins: registry);
+    final changes = <String?>[];
+    local.addListener(() => changes.add(local.lastChangedTaskId));
+    await store.enqueue(GenerationInput(
+      taskId: 't', provider: provider, prompt: '猫',
+      params: const GenerationParams(),
+      postprocessors: const [
+        ProcessingStep(pluginId: 'test', version: '1.0.0', processorId: 'test.block'),
+      ],
+    ));
+    final running = local.drain();
+    client.events.add(GenerationEvent('image', bytes: image));
+    await client.events.close();
+    await blocked.entered.future.timeout(const Duration(seconds: 5));
+    expect(changes, ['t', 't']); // 认领和首张落库。
+    expect((await mainTask()).status, TaskStatus.running);
+    await local.cancel('t');
+    blocked.gate.complete();
+    await running;
+    final task = (await store.tasks()).single;
+    expect(task.status, TaskStatus.aborted);
+    expect(task.outputs, hasLength(1));
+    expect(client.calls, 1);
   });
 
   test('预处理期间取消后不再调用生成', () async {
