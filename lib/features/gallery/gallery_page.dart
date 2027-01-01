@@ -1384,7 +1384,9 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
     if (_saving) return;
     setState(() { _saving = true; _error = null; });
     try {
-      final saved = await saveImageToDevice(widget.store, asset);
+      final saved = await saveImageToDevice(widget.store, asset,
+        removeC2pa: (await widget.store.removeC2paOnSave).value,
+      );
       if (saved && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(kIsWeb ? '已发起浏览器下载' : '图片已保存')));
     } on PlatformException catch (error) {
       if (mounted) setState(() => _error = error.message ?? '保存失败，请检查存储空间');
@@ -1483,7 +1485,10 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
         Text('${index + 1}/${outputs.length}'),
         IconButton(tooltip: '下一张', onPressed: () => _pager.nextPage(duration: const Duration(milliseconds: 200), curve: Curves.easeOut), icon: const Icon(Icons.chevron_right)),
       ]),
-      TextButton.icon(onPressed: _saving ? null : () => _saveImage(asset), icon: const Icon(Icons.download_outlined), label: Text(_saving ? '正在保存…' : '保存到设备')),
+      Wrap(alignment: WrapAlignment.center, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        TextButton.icon(onPressed: _saving ? null : () => _saveImage(asset), icon: const Icon(Icons.download_outlined), label: Text(_saving ? '正在保存…' : '保存到设备')),
+        SizedBox(width: 240, child: RemoveC2paSwitch(widget.store)),
+      ]),
       Wrap(children: [
         if (supportsFileShare) Builder(builder: (anchorContext) => TextButton.icon(
           onPressed: () => _action(() async {

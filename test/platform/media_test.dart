@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive.dart' show getCrc32;
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -40,7 +42,24 @@ void main() {
   late StudioStore store;
   late _Picker picker;
   late FilePickerPlatform originalPicker;
-  final bytes = Uint8List.fromList([137, 80, 78, 71]);
+  final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==');
+  List<int> chunk(String name, List<int> data) {
+    final body = [...name.codeUnits, ...data];
+    return [
+      ...(ByteData(4)..setUint32(0, data.length)).buffer.asUint8List(),
+      ...body,
+      ...(ByteData(4)..setUint32(0, getCrc32(body))).buffer.asUint8List(),
+    ];
+  }
+  final bytes = Uint8List.fromList([
+    ...png.take(33),
+    ...chunk('sRGB', [0]),
+    ...chunk('tEXt', 'Comment\x00caBX C2PA'.codeUnits),
+    ...png.skip(33),
+  ]);
+  final marked = Uint8List.fromList([
+    ...bytes.take(33), ...chunk('caBX', 'sample'.codeUnits), ...bytes.skip(33),
+  ]);
   final asset = ImageAsset(id: 'a' * 64, hash: 'a' * 64, path: 'assets/${'a' * 64}.png', mime: 'image/png', bytes: bytes.length);
 
   setUp(() async {
@@ -60,6 +79,42 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
     store.dispose();
     await root.delete(recursive: true);
+  });
+
+  test('相册与回退均使用去清单副本，成功和异常都清理临时目录，关闭后使用原图', () async {
+    final source = store.fileFor(asset);
+    await source.writeAsBytes(marked);
+    late File temporary;
+    var failGallery = false;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      temporary = File(call.arguments['path'] as String);
+      expect(temporary.path, isNot(source.path));
+      expect(await temporary.readAsBytes(), bytes);
+      if (failGallery) throw PlatformException(code: 'save_failed');
+      return true;
+    });
+    expect(await saveImageToDevice(store, asset), isTrue);
+    expect(picker.calls, 0);
+    expect(await temporary.parent.exists(), isFalse);
+    failGallery = true;
+    expect(await saveImageToDevice(store, asset), isTrue);
+    expect(await temporary.parent.exists(), isFalse);
+    expect(picker.savedBytes, bytes);
+    expect(await source.readAsBytes(), marked);
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.arguments['path'], source.path);
+      return false;
+    });
+    expect(await saveImageToDevice(store, asset, removeC2pa: false), isTrue);
+    expect(picker.savedBytes, marked);
+  });
+
+  test('无法确定分块边界时明确失败，不回退保存未处理的文件', () async {
+    await store.fileFor(asset).writeAsBytes(marked.take(44).toList());
+    await expectLater(saveImageToDevice(store, asset),
+      throwsA(isA<PlatformException>().having((e) => e.message, 'message', contains('C2PA'))));
+    expect(picker.calls, 0);
   });
 
   test('Android 相册成功时传递本地路径和 MIME，不打开文件窗口', () async {

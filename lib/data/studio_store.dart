@@ -748,6 +748,16 @@ class StudioStore extends ChangeNotifier {
   // 页面重建时仍与之前的点击共用写入顺序。单次错误交给调用方，不阻塞后续选择。
   Future<void> _galleryWrites = Future.value();
 
+  late final Future<ValueNotifier<bool>> removeC2paOnSave =
+      setting('imageExport').then((data) => ValueNotifier(data?['removeC2pa'] != false));
+
+  Future<void> setRemoveC2paOnSave(bool value) async {
+    (await removeC2paOnSave).value = value;
+    final write = _galleryWrites.then((_) => saveSetting('imageExport', {'removeC2pa': value}));
+    _galleryWrites = write.catchError((Object _) {});
+    await write;
+  }
+
   Future<void> saveGalleryLayout(String layout) {
     final write = _galleryWrites.then((_) => saveSetting('gallery', {'layout': layout}));
     _galleryWrites = write.catchError((Object _) {});

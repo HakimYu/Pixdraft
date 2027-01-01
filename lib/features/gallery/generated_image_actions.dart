@@ -21,6 +21,42 @@ Rect? shareOrigin(BuildContext? context) {
       : null;
 }
 
+class RemoveC2paSwitch extends StatelessWidget {
+  const RemoveC2paSwitch(this.store, {super.key});
+
+  final StudioStore store;
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<ValueNotifier<bool>>(
+    future: store.removeC2paOnSave,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) return const Text('无法读取保存偏好');
+      final preference = snapshot.data;
+      if (preference == null) return const SizedBox(height: 48);
+      return ValueListenableBuilder<bool>(
+        valueListenable: preference,
+        builder: (context, value, _) => SwitchListTile(
+          dense: true,
+          title: const Text('移除 C2PA 元数据'),
+          value: value,
+          onChanged: (next) async {
+            final messenger = ScaffoldMessenger.of(context);
+            try {
+              await store.setRemoveC2paOnSave(next);
+            } catch (_) {
+              if (messenger.mounted) {
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('未能记住保存偏好，本次仍生效')),
+                );
+              }
+            }
+          },
+        ),
+      );
+    },
+  );
+}
+
 Future<void> showGeneratedImageActions(
   BuildContext context,
   StudioStore store,
@@ -28,6 +64,22 @@ Future<void> showGeneratedImageActions(
   List<ImageAction> more = const [],
 }) async {
   final messenger = ScaffoldMessenger.of(context);
+  final ImageAction save = (
+    icon: Icons.download_outlined,
+    label: '保存到设备',
+    run: () async {
+      final saved = await saveImageToDevice(
+        store,
+        output.asset,
+        removeC2pa: (await store.removeC2paOnSave).value,
+      );
+      if (saved && messenger.mounted) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(kIsWeb ? '已发起浏览器下载' : '图片已保存')),
+        );
+      }
+    },
+  );
   final actions = <ImageAction>[
     (
       icon: Icons.ios_share,
@@ -38,18 +90,7 @@ Future<void> showGeneratedImageActions(
         ], shareOrigin: shareOrigin(context));
       },
     ),
-    (
-      icon: Icons.download_outlined,
-      label: '保存到设备',
-      run: () async {
-        final saved = await saveImageToDevice(store, output.asset);
-        if (saved && messenger.mounted) {
-          messenger.showSnackBar(
-            SnackBar(content: Text(kIsWeb ? '已发起浏览器下载' : '图片已保存')),
-          );
-        }
-      },
-    ),
+    save,
     ...more,
   ];
 
@@ -88,12 +129,14 @@ Future<void> showGeneratedImageActions(
               ),
             ),
             const Divider(),
-            for (final action in actions)
+            for (final action in actions) ...[
               ListTile(
                 leading: Icon(action.icon),
                 title: Text(action.label),
                 onTap: () => Navigator.pop(sheetContext, action),
               ),
+              if (action == save) RemoveC2paSwitch(store),
+            ],
           ],
         ),
       );

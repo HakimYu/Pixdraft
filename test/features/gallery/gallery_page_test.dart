@@ -104,6 +104,9 @@ class _FakeStore extends StudioStore {
   final List<StudioTask> taskList;
 
   @override
+  Future<Uint8List> readAsset(ImageAsset asset) async => fileFor(asset).readAsBytesSync();
+
+  @override
   Future<List<StudioTask>> tasks() async {
     fullReads++;
     return List.of(taskList);
@@ -367,6 +370,7 @@ Future<void> _decodeFiles(WidgetTester tester, List<File> files) async {
           ResizeImage(image, width: side, height: side, policy: ResizeImagePolicy.fit),
         // 390 宽的双列瀑布流中，竖图按非正方形尺寸解码。
         ResizeImage(image, width: 192, height: 256, policy: ResizeImagePolicy.fit),
+        ResizeImage(image, width: 320, height: 384, policy: ResizeImagePolicy.fit),
         ResizeImage.resizeIfNeeded(640, null, image),
         image,
       ]) {
@@ -1334,6 +1338,47 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('窄屏详情和操作菜单共享导出偏好，切换不触发保存或关闭菜单', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.reset);
+    const channel = MethodChannel('image_gen/media');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var calls = 0;
+    messenger.setMockMethodCallHandler(channel, (_) async { calls++; return true; });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await _decodeSamples(tester, root, ['mist']);
+    await _pump(tester, root: root, recordFrames: true, tasks: [
+      _task('t1', outputs: [_asset('mist')]),
+    ]);
+    final store = tester.widget<GalleryPage>(find.byType(GalleryPage)).store as _FakeStore;
+    await tester.tap(find.text('一只猫'));
+    await tester.pumpAndSettle();
+    final toggle = find.widgetWithText(SwitchListTile, '移除 C2PA 元数据');
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    await _saveFrame(tester, 'export-detail');
+    await tester.tap(find.descendant(of: toggle, matching: find.byType(Switch)));
+    await tester.pumpAndSettle();
+    expect(store.settings['imageExport'], {'removeC2pa': false});
+    await tester.longPress(find.byType(PageView));
+    await tester.pumpAndSettle();
+    final sheet = find.byKey(const ValueKey('generated-image-actions'));
+    final option = find.descendant(of: sheet, matching: toggle);
+    expect(tester.widget<SwitchListTile>(option).value, isFalse);
+    await _saveFrame(tester, 'export-menu');
+    await tester.tap(find.descendant(of: option, matching: find.byType(Switch)));
+    await tester.pumpAndSettle();
+    expect(sheet, findsOneWidget);
+    expect(tester.widget<SwitchListTile>(option).value, isTrue);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    expect(calls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('保存当前输出时禁用重复点击，完成后显示成功反馈', (tester) async {
     _tallView(tester);
     final result = Completer<bool>();
@@ -1346,7 +1391,7 @@ void main() {
       return result.future;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await _pump(tester, tasks: [_task('t1', outputs: [_asset('a1'), _asset('a2')])]);
+    await _pump(tester, root: root, tasks: [_task('t1', outputs: [_asset('a1'), _asset('a2')])]);
     await tester.tap(find.text('一只猫'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('下一张'));
@@ -1372,6 +1417,7 @@ void main() {
     await assets.create();
     // 编辑输出需要真实 PNG 才能进入编辑器画布。
     await File('${assets.path}/${_hash('a1')}.png').writeAsBytes(await encodeMask(40, 30, const Rect.fromLTRB(.4, .4, .6, .6)));
+    await File('${root.path}/${_asset('a1').path}').copy('${root.path}/${_asset('a2').path}');
     await _paintSample(root, 'mist', const Color(0xff365c66), const Size(640, 440));
     await _paintSample(root, 'ember', const Color(0xffa14c45), const Size(450, 640));
     await _paintSample(root, 'tide', const Color(0xff446d75), const Size(640, 380));
