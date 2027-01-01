@@ -207,6 +207,11 @@ class StudioStore extends ChangeNotifier {
     }, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
+  /// 服务商声明和请求格式都可能与实际返回的原图不一致。
+  Future<ImageAsset> saveGeneratedAsset(Uint8List bytes, {String? remoteUrl}) async {
+    return saveAsset(bytes, detectImageMime(bytes), remoteUrl: remoteUrl);
+  }
+
   Future<ImageAsset> saveAsset(
     Uint8List bytes,
     String mime, {

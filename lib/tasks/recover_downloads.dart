@@ -20,7 +20,7 @@ Future<int> retrySavedDownloads(StudioStore store, String taskId, {Dio? download
       final task = await store.task(taskId);
       if (task == null || task.status == TaskStatus.running || task.status == TaskStatus.queued) throw StateError('请先停止任务再重新下载');
       final bytes = await downloadImage(value['url'] as String, downloader: dio);
-      final asset = await store.saveAsset(bytes, value['mime'] as String, remoteUrl: value['url'] as String);
+      final asset = await store.saveGeneratedAsset(bytes, remoteUrl: value['url'] as String);
       await store.db.transaction((tx) async {
         final tasks = await tx.query('tasks', where: 'id = ?', whereArgs: [taskId]);
         if (tasks.isEmpty || ['running', 'queued'].contains(tasks.single['status']) || tasks.single['attempt'] != task.attempt) throw StateError('任务状态已变化，请重新操作');

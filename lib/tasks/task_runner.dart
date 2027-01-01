@@ -306,11 +306,7 @@ class TaskRunner extends ChangeNotifier {
               }
             }
             if (bytes == null) throw const FormatException('服务返回的图片内容为空');
-            final asset = await store.saveAsset(
-              bytes,
-              event.mime,
-              remoteUrl: event.url,
-            );
+            final asset = await store.saveGeneratedAsset(bytes, remoteUrl: event.url);
             if (_cancelled.contains(id)) break;
             if (!await store.attachOutput(
               id,

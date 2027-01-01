@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/models/models.dart';
 import 'package:image_gen/tasks/recover_downloads.dart';
@@ -49,12 +50,12 @@ void main() {
     await store.saveSetting('pending:t:0:0', {'url': url, 'mime': 'image/png', 'taskId': 't', 'attempt': 0, 'position': 0});
   }
 
-  Dio dioReturningPng(RecordingAdapter adapter) => Dio()..httpClientAdapter = adapter;
+  Dio dioWithAdapter(RecordingAdapter adapter) => Dio()..httpClientAdapter = adapter;
 
   test('只 GET 已保存的地址、不带凭据，成功后清理 pending 并落盘', () async {
     await seed();
     final adapter = RecordingAdapter((_) async => ResponseBody(Stream.value(png), 200, headers: {Headers.contentTypeHeader: ['image/png']}));
-    final recovered = await retrySavedDownloads(store, 't', downloader: dioReturningPng(adapter));
+    final recovered = await retrySavedDownloads(store, 't', downloader: dioWithAdapter(adapter));
     expect(recovered, 1);
     final request = adapter.requests.single;
     expect(request.method, 'GET');
@@ -71,11 +72,38 @@ void main() {
     expect(await store.db.query('tasks'), hasLength(1));
   });
 
+  test('旧 pending 和响应头误标 PNG 时重新下载仍保存原始 JPEG', () async {
+    await seed();
+    final jpeg = img.encodeJpg(img.Image(width: 7, height: 3));
+    final adapter = RecordingAdapter((_) async => ResponseBody(Stream.value(jpeg), 200,
+        headers: {Headers.contentTypeHeader: ['image/png']}));
+    expect(await retrySavedDownloads(store, 't', downloader: dioWithAdapter(adapter)), 1);
+    final task = (await store.tasks()).single;
+    expect(task.status, TaskStatus.done);
+    final asset = task.outputs.single;
+    expect(asset.mime, 'image/jpeg');
+    expect(asset.path, endsWith('.jpeg'));
+    expect((asset.width, asset.height), (7, 3));
+    expect(await store.readAsset(asset), jpeg);
+    expect(await store.db.query('settings', where: 'key LIKE ?', whereArgs: ['pending:%']), isEmpty);
+  });
+
+  test('重新下载遇到带 SVG 的 HTML 时拒绝落库并保留 pending', () async {
+    await seed();
+    final adapter = RecordingAdapter((_) async => ResponseBody.fromString(
+        '<html><body><svg width="1" height="1"></svg></body></html>', 200));
+    await expectLater(retrySavedDownloads(store, 't', downloader: dioWithAdapter(adapter)),
+        throwsA(isA<FormatException>()));
+    expect(await store.db.query('assets'), isEmpty);
+    expect((await store.tasks()).single.outputs, isEmpty);
+    expect(await store.db.query('settings', where: 'key LIKE ?', whereArgs: ['pending:%']), hasLength(1));
+  });
+
   test('运行中的任务不允许恢复，pending 保留且不发请求', () async {
     await seed(status: TaskStatus.running);
     final adapter = RecordingAdapter((_) async => ResponseBody(Stream.value(png), 200));
     await expectLater(
-      retrySavedDownloads(store, 't', downloader: dioReturningPng(adapter)),
+      retrySavedDownloads(store, 't', downloader: dioWithAdapter(adapter)),
       throwsA(isA<StateError>().having((e) => e.message, 'message', contains('请先停止'))),
     );
     expect(adapter.requests, isEmpty);
@@ -86,7 +114,7 @@ void main() {
   test('下载失败时 pending 保留且不写入结果', () async {
     await seed();
     final adapter = RecordingAdapter((_) async => ResponseBody(Stream.value(Uint8List(0)), 500));
-    await expectLater(retrySavedDownloads(store, 't', downloader: dioReturningPng(adapter)), throwsA(isA<DioException>()));
+    await expectLater(retrySavedDownloads(store, 't', downloader: dioWithAdapter(adapter)), throwsA(isA<DioException>()));
     expect((await store.tasks()).single.outputs, isEmpty);
     expect(await store.db.query('assets'), isEmpty);
     expect(await store.db.query('settings', where: 'key LIKE ?', whereArgs: ['pending:%']), hasLength(1));
@@ -95,7 +123,7 @@ void main() {
     await seed();
     await store.updateTask('t', {'attempt': 1, 'status': 'error', 'error': '新尝试失败'});
     final adapter = RecordingAdapter((_) async => ResponseBody(Stream.value(png), 200));
-    expect(await retrySavedDownloads(store, 't', downloader: dioReturningPng(adapter)), 1);
+    expect(await retrySavedDownloads(store, 't', downloader: dioWithAdapter(adapter)), 1);
     final task = (await store.tasks()).single;
     expect(task.status, TaskStatus.error);
     expect(task.error, '新尝试失败');

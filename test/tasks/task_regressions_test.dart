@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/models/models.dart';
 import 'package:image_gen/platform/background_worker.dart';
@@ -129,6 +130,47 @@ void main() {
     expect(runner.previews, isEmpty);
     expect(client.calls, 1);
   });
+  test('请求 PNG 时按内联 JPEG 和下载 WebP 的实际格式保存原图', () async {
+    final jpeg = img.encodeJpg(img.Image(width: 4, height: 5));
+    final webp = base64Decode('UklGRjwAAABXRUJQVlA4TC8AAAAvAkAAAC9AIEBRPPX/hRME2bahbSc9QbZtaNtRP/+5fzeHmrYN2FDnX06N6H9MLwA=');
+    final downloads = _Downloads(webp)..fail = false;
+    final dio = Dio()..httpClientAdapter = downloads;
+    addTearDown(dio.close);
+    runner = TaskRunner(store, client, downloader: dio);
+    await enqueue(count: 2);
+    final running = runner.drain();
+    await client.started.future;
+    client.events.add(GenerationEvent('image', bytes: jpeg));
+    const url = 'https://cdn.test/image.png';
+    client.events.add(const GenerationEvent('image', url: url, mime: 'image/png'));
+    await client.events.close();
+    await running;
+
+    final task = (await store.tasks()).single;
+    expect(task.status, TaskStatus.done);
+    final [inline, downloaded] = task.outputs;
+    expect(inline.mime, 'image/jpeg');
+    expect(inline.path, endsWith('.jpeg'));
+    expect((inline.width, inline.height), (4, 5));
+    expect(await store.readAsset(inline), jpeg);
+    expect(downloaded.remoteUrl, url);
+    expect(downloaded.mime, 'image/webp');
+    expect(downloaded.path, endsWith('.webp'));
+    expect((downloaded.width, downloaded.height), (3, 2));
+    expect(await store.readAsset(downloaded), webp);
+  });
+
+  test('内联数据只有 JPEG 文件头时拒绝落库', () async {
+    await enqueue();
+    final running = runner.drain();
+    await client.started.future;
+    client.events.add(GenerationEvent('image', bytes: Uint8List.fromList([255, 216, 255])));
+    await client.events.close();
+    await running;
+    expect((await store.tasks()).single.status, TaskStatus.error);
+    expect(await store.db.query('assets'), isEmpty);
+  });
+
   test('连续下载失败不覆盖地址，后续结果仍保存，恢复只发 GET', () async {
     await enqueue(count: 3);
     final downloads = _Downloads(png);
