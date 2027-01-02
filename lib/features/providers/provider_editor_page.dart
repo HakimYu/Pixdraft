@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import '../../models/models.dart';
 import '../../plugins/plugin_contract.dart';
@@ -202,6 +203,7 @@ class _ProviderEditorPageState extends State<ProviderEditorPage> {
 
   Future<void> _copyApiKey(ProviderConfig provider) async {
     String message;
+    var copied = false;
     try {
       final key = await widget.store.apiKey(
         provider.id,
@@ -212,15 +214,14 @@ class _ProviderEditorPageState extends State<ProviderEditorPage> {
         message = '此供应商尚未保存 API 密钥';
       } else {
         await Clipboard.setData(ClipboardData(text: key));
+        copied = true;
         message = 'API 密钥已复制';
       }
     } catch (_) {
       message = '复制 API 密钥失败';
     }
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(message)),
-      );
+      ScaffoldMessenger.of(context).showNotice(message, error: !copied);
     }
   }
 

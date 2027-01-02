@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import '../../plugins/plugin_manifest.dart';
 import '../../plugins/plugin_manager.dart';
@@ -62,32 +63,32 @@ class _PluginsPageState extends State<PluginsPage> {
     _ => fallback,
   };
 
-  void _toast(String message) {
+  void _toast(String message, {bool error = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+        .showNotice(message, error: error);
   }
 
   Future<void> _import() async {
     if (_busy) return;
     final manager = _manager;
-    if (manager == null) return _toast('插件管理器还没有就绪');
+    if (manager == null) return _toast('插件管理器还没有就绪', error: true);
     Uint8List? bytes;
     try {
       bytes = await (widget.pickArchive ?? _pickZip)();
     } catch (error) {
-      return _toast(_message(error, '无法读取所选 ZIP 文件'));
+      return _toast(_message(error, '无法读取所选 ZIP 文件'), error: true);
     }
     if (!mounted) return;
     if (bytes == null) return;
-    if (bytes.isEmpty) return _toast('ZIP 文件为空');
+    if (bytes.isEmpty) return _toast('ZIP 文件为空', error: true);
     if (bytes.length > maxPluginArchiveBytes)
-      return _toast('插件 ZIP 不能超过 16 MB');
+      return _toast('插件 ZIP 不能超过 16 MB', error: true);
     final PluginManifest manifest;
     try {
       manifest = await manager.inspect(bytes);
     } catch (error) {
-      return _toast(_message(error, '不是有效的插件包，请检查 ZIP 内容'));
+      return _toast(_message(error, '不是有效的插件包，请检查 ZIP 内容'), error: true);
     }
     if (!mounted) return;
     final existing = _plugins
@@ -141,7 +142,7 @@ class _PluginsPageState extends State<PluginsPage> {
       await _load();
       _toast('${installed.name} ${installed.version} 已安装，尚未启用');
     } catch (error) {
-      _toast(_message(error, '插件安装失败，请检查 ZIP 内容'));
+      _toast(_message(error, '插件安装失败，请检查 ZIP 内容'), error: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -236,7 +237,7 @@ class _PluginsPageState extends State<PluginsPage> {
       await _load();
       _toast(enabled ? '已启用 ${plugin.name}' : '已停用 ${plugin.name}');
     } catch (error) {
-      _toast(_message(error, '切换插件状态失败'));
+      _toast(_message(error, '切换插件状态失败'), error: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -269,7 +270,7 @@ class _PluginsPageState extends State<PluginsPage> {
       await _load();
       _toast('已卸载 ${plugin.name}');
     } catch (error) {
-      _toast(_message(error, '卸载插件失败'));
+      _toast(_message(error, '卸载插件失败'), error: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }

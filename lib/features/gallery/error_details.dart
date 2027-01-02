@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../notice.dart';
+
 class ErrorDetails extends StatelessWidget {
   const ErrorDetails({super.key, required this.message});
   final String message;
@@ -11,10 +13,10 @@ class ErrorDetails extends StatelessWidget {
     try {
       await Clipboard.setData(ClipboardData(text: message));
     } catch (_) {
-      if (messenger.mounted) messenger.showSnackBar(const SnackBar(content: Text('复制报错失败')));
+      if (messenger.mounted) messenger.showNotice('复制报错失败', error: true);
       return;
     }
-    if (messenger.mounted) messenger.showSnackBar(const SnackBar(content: Text('完整报错已复制')));
+    if (messenger.mounted) messenger.showNotice('完整报错已复制');
   }
 
   @override

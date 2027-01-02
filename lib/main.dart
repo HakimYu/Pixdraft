@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'features/notice.dart';
 import 'data/studio_store.dart';
 import 'features/backup/backup_page.dart';
 import 'features/studio_theme.dart';
@@ -404,7 +405,7 @@ class _StudioHomeState extends State<StudioHome> with WidgetsBindingObserver {
                       onTap: () async {
                         final messenger = ScaffoldMessenger.of(context);
                         final result = await BackgroundTasks.start(store: widget.store);
-                        messenger.showSnackBar(SnackBar(content: Text(result.message ?? '后台执行已启动')));
+                        if (messenger.mounted) messenger.showNotice(result.message ?? '后台执行已启动', error: !result.started);
                       },
                     ),
                     _settingsGroup('关于'),

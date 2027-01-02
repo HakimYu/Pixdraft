@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../notice.dart';
 import '../../data/image_validation.dart';
 import '../../data/studio_store.dart';
 import '../../models/models.dart';
@@ -90,7 +91,7 @@ class _PluginToolsPageState extends State<PluginToolsPage> {
 
   void _toast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context).showNotice(message, error: true);
   }
 
   @override
@@ -255,7 +256,7 @@ class _ToolRunPageState extends State<ToolRunPage> {
     if (!mounted) return;
     setState(() => _running = false);
     final failed = _results.where((item) => item.error != null).length;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(cancelled ? '已取消，完成的 ${_results.length} 张已保存到作品' : failed == 0 ? '处理完成，结果已保存到作品' : '完成 ${_results.length - failed} 张，失败 $failed 张')));
+    ScaffoldMessenger.of(context).showNotice(cancelled ? '已取消，完成的 ${_results.length} 张已保存到作品' : failed == 0 ? '处理完成，结果已保存到作品' : '完成 ${_results.length - failed} 张，失败 $failed 张', error: failed > 0);
   }
 
   @override

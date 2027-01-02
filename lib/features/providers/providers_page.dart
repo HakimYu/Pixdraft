@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import '../../models/models.dart';
 import '../../plugins/plugin_contract.dart';
@@ -89,10 +90,10 @@ class _ProvidersPageState extends State<ProvidersPage> {
     }
   }
 
-  void _showMessage(String message) {
+  void _showMessage(String message, {bool error = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+        .showNotice(message, error: error);
   }
 
   String _describe(Object error) =>
@@ -134,7 +135,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
       });
     } catch (error) {
       if (mounted) setState(() {});
-      _showMessage('保存失败：${_describe(error)}');
+      _showMessage('保存失败：${_describe(error)}', error: true);
     }
   }
 
@@ -145,7 +146,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
       setState(() => _selectedId = provider.id);
       _showMessage('已将「${provider.name}」设为默认供应商');
     } catch (error) {
-      _showMessage('设置默认供应商失败：${_describe(error)}');
+      _showMessage('设置默认供应商失败：${_describe(error)}', error: true);
     }
   }
 
@@ -161,7 +162,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
       await _load();
       _showMessage('已复制供应商，请重新填写密钥');
     } catch (error) {
-      _showMessage('复制失败：${_describe(error)}');
+      _showMessage('复制失败：${_describe(error)}', error: true);
     }
   }
 
@@ -198,7 +199,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
       await _load();
       _showMessage('已删除供应商');
     } catch (error) {
-      _showMessage('删除失败：${_describe(error)}');
+      _showMessage('删除失败：${_describe(error)}', error: true);
     }
   }
 
@@ -218,7 +219,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
     try {
       await widget.store.saveSetting('selection', {'providerId': fallback?.id});
     } catch (error) {
-      _showMessage('更新默认供应商失败：${_describe(error)}');
+      _showMessage('更新默认供应商失败：${_describe(error)}', error: true);
     }
   }
 
@@ -240,7 +241,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
     if (registry == null
         ? !_isLegacyConfig(provider)
         : _descriptorFor(provider) == null) {
-      _showMessage('适配器「${provider.adapterId}」未安装或未启用，无法检查连接；请先安装并启用对应插件。');
+      _showMessage('适配器「${provider.adapterId}」未安装或未启用，无法检查连接；请先安装并启用对应插件。', error: true);
       return;
     }
     setState(() {
@@ -255,7 +256,7 @@ class _ProvidersPageState extends State<ProvidersPage> {
       if (!mounted) return;
       setState(() => _checks[provider.id] = result);
     } catch (error) {
-      _showMessage('检查连接失败：${_describe(error)}');
+      _showMessage('检查连接失败：${_describe(error)}', error: true);
     } finally {
       if (mounted) setState(() => _checking.remove(provider.id));
     }

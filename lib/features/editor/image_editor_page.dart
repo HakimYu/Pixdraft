@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import '../../models/models.dart';
 import '../studio_image.dart';
@@ -285,11 +286,8 @@ class _ImageEditorPageState extends State<ImageEditorPage> {
     return '保存失败，请检查存储空间后重试';
   }
 
-  void _notify(String message) {
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    messenger
-      ?..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+  void _notify(String message, {bool error = true}) {
+    ScaffoldMessenger.maybeOf(context)?.showNotice(message, error: error);
   }
 
   String _status(EditorDraft draft) {
@@ -314,7 +312,7 @@ class _ImageEditorPageState extends State<ImageEditorPage> {
     return PopScope(
       canPop: !_saving,
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) _notify('正在保存，请稍候');
+        if (!didPop) _notify('正在保存，请稍候', error: false);
       },
       child: CallbackShortcuts(
         bindings: {

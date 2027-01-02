@@ -13,6 +13,7 @@ import 'package:image_gen/data/studio_store.dart';
 import 'package:image_gen/features/editor/editor_export.dart';
 import 'package:image_gen/features/create/create_page.dart';
 import 'package:image_gen/features/gallery/gallery_page.dart';
+import 'package:image_gen/features/gallery/generated_image_actions.dart';
 import 'package:image_gen/features/gallery/image_preview.dart';
 import 'package:image_gen/features/gallery/masonry_layout.dart';
 import 'package:image_gen/models/models.dart';
@@ -822,6 +823,55 @@ void main() {
     await tester.pumpAndSettle();
     expect(store.settings['gallery'], {'layout': 'grid'});
     expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '网格')).selected, isTrue);
+  });
+
+  testWidgets('连续移入回收站只撤销最近一批，再次移入的提示六秒后消失', (tester) async {
+    final tasks = [_task('a'), _task('b')];
+    await _pump(tester, tasks: tasks);
+    Future<void> trashFirst() async {
+      await tester.tap(find.byTooltip('移入回收站').first);
+      await tester.pumpAndSettle();
+      expect(find.text('撤销'), findsOneWidget);
+    }
+
+    await trashFirst();
+    await tester.pump(const Duration(seconds: 3));
+    await trashFirst();
+    await tester.pump(const Duration(seconds: 4));
+    await tester.tap(find.text('撤销'));
+    await tester.pumpAndSettle();
+    expect(tasks.first.deletedAt, isNotNull);
+    expect(tasks.last.deletedAt, isNull);
+    expect(find.byType(SnackBar), findsNothing);
+
+    await trashFirst();
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.text('撤销'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+    expect(tasks.last.deletedAt, isNotNull);
+  });
+
+  testWidgets('保存成功不覆盖偏好错误，四秒后可显示两秒的成功提示', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: Scaffold()));
+    final messenger = tester.state<ScaffoldMessengerState>(find.byType(ScaffoldMessenger));
+    final feedback = ImageSaveFeedback();
+    feedback.preferenceFailed(messenger);
+    await tester.pumpAndSettle();
+    feedback.saved(messenger);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.text('未能记住保存偏好，本次仍生效'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+    feedback.saved(messenger);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('图片已保存'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
   });
 
   testWidgets('瀑布流长历史按原图比例懒加载，长按多选可一次撤销', (tester) async {

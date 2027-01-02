@@ -12,6 +12,7 @@ import 'image_preview.dart';
 import 'masonry_layout.dart';
 import 'task_center.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../data/image_validation.dart';
@@ -50,23 +51,17 @@ Future<void> _moveToTrash(BuildContext context, StudioStore store, Set<String> i
     await store.updateTasks(ids, changes);
   }
   if (!messenger.mounted) return;
-  messenger.clearSnackBars();
-  messenger.showSnackBar(
-    SnackBar(
-      content: Text('已将 ${ids.length} 个任务移入回收站'),
-      action: SnackBarAction(
-        label: '撤销',
-        onPressed: () async {
-          try {
-            await store.updateTasks(ids, {'deleted_at': null});
-          } catch (_) {
-            if (messenger.mounted) {
-              messenger.showSnackBar(const SnackBar(content: Text('无法撤销，请在回收站核对任务状态')));
-            }
-          }
-        },
-      ),
-    ),
+  messenger.showNotice(
+    '已将 ${ids.length} 个任务移入回收站',
+    undo: () async {
+      try {
+        await store.updateTasks(ids, {'deleted_at': null});
+      } catch (_) {
+        if (messenger.mounted) {
+          messenger.showNotice('无法撤销，请在回收站核对任务状态', error: true);
+        }
+      }
+    },
   );
 }
 
@@ -266,7 +261,7 @@ class _GalleryPageState extends State<GalleryPage> {
     } catch (error) {
       if (!mounted) return;
       final message = error is StateError ? error.message : '操作失败，请重试';
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      ScaffoldMessenger.of(context).showNotice(message, error: true);
     }
   }
 
@@ -334,7 +329,7 @@ class _GalleryPageState extends State<GalleryPage> {
   Future<void> _openPlugins() async {
     final assets = {for (final t in _tasks.where((t) => _selected.contains(t.id))) for (final a in t.outputs) a.id: a}.values.toList();
     if (assets.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('所选任务没有图片')));
+      ScaffoldMessenger.of(context).showNotice('所选任务没有图片', error: true);
       return;
     }
     setState(_selected.clear);
@@ -347,7 +342,7 @@ class _GalleryPageState extends State<GalleryPage> {
     try {
       await shareImages(widget.store, assets, shareOrigin: origin);
     } on UnsupportedError {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(fileShareAlternative)));
+      if (mounted) ScaffoldMessenger.of(context).showNotice(fileShareAlternative, error: true);
     }
   });
   Future<void> _restoreLayout() async {
@@ -1268,6 +1263,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
   bool _canResume = false;
   String? _error;
   int _loadRevision = 0;
+  final _saveFeedback = ImageSaveFeedback();
   bool _saving = false;
   int _index = 0;
   bool _positioned = false;
@@ -1387,7 +1383,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
       final saved = await saveImageToDevice(widget.store, asset,
         removeC2pa: (await widget.store.removeC2paOnSave).value,
       );
-      if (saved && mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(kIsWeb ? '已发起浏览器下载' : '图片已保存')));
+      if (saved && mounted) _saveFeedback.saved(ScaffoldMessenger.of(context));
     } on PlatformException catch (error) {
       if (mounted) setState(() => _error = error.message ?? '保存失败，请检查存储空间');
     } catch (_) {
@@ -1421,7 +1417,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
           final confirmed = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('重新生成？'), content: const Text('将使用原始参数再次请求，可能产生新的费用。已有图片会保留。若只是下载失败，请使用重新下载。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('重新生成'))]));
           if (confirmed == true) await _action(() => widget.retry(task.id));
         }, icon: const Icon(Icons.refresh), label: const Text('原位重试')),
-        if (!active) OutlinedButton.icon(onPressed: () => _action(() async { final count = await retrySavedDownloads(widget.store, task.id); if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(count == 0 ? '没有待下载的结果' : '已恢复 $count 张图片'))); }), icon: const Icon(Icons.cloud_download_outlined), label: const Text('重新下载已有结果')),
+        if (!active) OutlinedButton.icon(onPressed: () => _action(() async { final count = await retrySavedDownloads(widget.store, task.id); if (context.mounted) ScaffoldMessenger.of(context).showNotice(count == 0 ? '没有待下载的结果' : '已恢复 $count 张图片', error: count == 0); }), icon: const Icon(Icons.cloud_download_outlined), label: const Text('重新下载已有结果')),
         OutlinedButton.icon(onPressed: () { widget.reuse(task.input); Navigator.pop(context); }, icon: const Icon(Icons.tune), label: const Text('复用参数')),
         if (!active) OutlinedButton.icon(onPressed: () => _action(() => task.deletedAt == null ? _moveToTrash(context, widget.store, {task.id}) : widget.store.updateTask(task.id, {'deleted_at': null})), icon: Icon(task.deletedAt == null ? Icons.delete_outline : Icons.restore), label: Text(task.deletedAt == null ? '移入回收站' : '恢复')),
         if (task.deletedAt != null && !active) TextButton(onPressed: () async { final confirmed = await showDialog<bool>(context: context, builder: (context) => AlertDialog(title: const Text('彻底删除此任务？'), content: const Text('此操作不可撤销。'), actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('彻底删除'))])); if (confirmed == true) await _action(() async { await widget.store.purgeTask(task.id); if (context.mounted) Navigator.pop(context); }); }, child: const Text('彻底删除')),
@@ -1487,7 +1483,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
       ]),
       Wrap(alignment: WrapAlignment.center, crossAxisAlignment: WrapCrossAlignment.center, children: [
         TextButton.icon(onPressed: _saving ? null : () => _saveImage(asset), icon: const Icon(Icons.download_outlined), label: Text(_saving ? '正在保存…' : '保存到设备')),
-        SizedBox(width: 240, child: RemoveC2paSwitch(widget.store)),
+        SizedBox(width: 240, child: RemoveC2paSwitch(widget.store, _saveFeedback)),
       ]),
       Wrap(children: [
         if (supportsFileShare) Builder(builder: (anchorContext) => TextButton.icon(

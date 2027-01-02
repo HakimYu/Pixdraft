@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import '../studio_image.dart';
 import '../../models/models.dart';
@@ -428,7 +429,7 @@ class _CreatePageState extends State<CreatePage> with WidgetsBindingObserver {
       const message = '草稿保存失败，请检查存储空间';
       _update(() => _error ??= message);
       if (_sheet.isAttached) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text(message)));
+        ScaffoldMessenger.of(context).showNotice(message, error: true);
       }
     }
   }

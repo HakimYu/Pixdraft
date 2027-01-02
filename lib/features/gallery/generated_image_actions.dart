@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import '../../models/models.dart';
 import '../../platform/media.dart';
@@ -21,10 +22,29 @@ Rect? shareOrigin(BuildContext? context) {
       : null;
 }
 
+// 偏好写入与图片导出可能以任意顺序完成，保存成功时保留仍在显示的警告。
+class ImageSaveFeedback {
+  Future<SnackBarClosedReason>? _warning;
+
+  void preferenceFailed(ScaffoldMessengerState messenger) async {
+    final warning = messenger.showNotice('未能记住保存偏好，本次仍生效', error: true);
+    _warning = warning;
+    await warning;
+    if (_warning == warning) _warning = null;
+  }
+
+  void saved(ScaffoldMessengerState messenger) {
+    if (_warning == null) {
+      messenger.showNotice(kIsWeb ? '已发起浏览器下载' : '图片已保存');
+    }
+  }
+}
+
 class RemoveC2paSwitch extends StatelessWidget {
-  const RemoveC2paSwitch(this.store, {super.key});
+  const RemoveC2paSwitch(this.store, this.feedback, {super.key});
 
   final StudioStore store;
+  final ImageSaveFeedback feedback;
 
   @override
   Widget build(BuildContext context) => FutureBuilder<ValueNotifier<bool>>(
@@ -45,9 +65,7 @@ class RemoveC2paSwitch extends StatelessWidget {
               await store.setRemoveC2paOnSave(next);
             } catch (_) {
               if (messenger.mounted) {
-                messenger.showSnackBar(
-                  const SnackBar(content: Text('未能记住保存偏好，本次仍生效')),
-                );
+                feedback.preferenceFailed(messenger);
               }
             }
           },
@@ -64,6 +82,7 @@ Future<void> showGeneratedImageActions(
   List<ImageAction> more = const [],
 }) async {
   final messenger = ScaffoldMessenger.of(context);
+  final feedback = ImageSaveFeedback();
   final ImageAction save = (
     icon: Icons.download_outlined,
     label: '保存到设备',
@@ -74,9 +93,7 @@ Future<void> showGeneratedImageActions(
         removeC2pa: (await store.removeC2paOnSave).value,
       );
       if (saved && messenger.mounted) {
-        messenger.showSnackBar(
-          SnackBar(content: Text(kIsWeb ? '已发起浏览器下载' : '图片已保存')),
-        );
+        feedback.saved(messenger);
       }
     },
   );
@@ -135,7 +152,7 @@ Future<void> showGeneratedImageActions(
                 title: Text(action.label),
                 onTap: () => Navigator.pop(sheetContext, action),
               ),
-              if (action == save) RemoveC2paSwitch(store),
+              if (action == save) RemoveC2paSwitch(store, feedback),
             ],
           ],
         ),
@@ -147,19 +164,15 @@ Future<void> showGeneratedImageActions(
     await action.run();
   } on UnsupportedError {
     if (messenger.mounted) {
-      messenger.showSnackBar(
-        const SnackBar(content: Text(fileShareAlternative)),
-      );
+      messenger.showNotice(fileShareAlternative, error: true);
     }
   } on PlatformException catch (error) {
     if (messenger.mounted) {
-      messenger.showSnackBar(
-        SnackBar(content: Text(error.message ?? '操作失败，请重试')),
-      );
+      messenger.showNotice(error.message ?? '操作失败，请重试', error: true);
     }
   } catch (_) {
     if (messenger.mounted) {
-      messenger.showSnackBar(const SnackBar(content: Text('操作失败，请重试')));
+      messenger.showNotice('操作失败，请重试', error: true);
     }
   }
 }

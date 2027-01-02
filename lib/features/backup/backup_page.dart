@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../notice.dart';
 import '../../data/studio_store.dart';
 import 'backup_encryption.dart';
 import 'backup_file_io.dart';
@@ -206,7 +207,7 @@ class _BackupPageState extends State<BackupPage> {
     if (!mounted) return;
     setState(() => _status = message);
     ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(message)));
+        .showNotice(message, error: true);
   }
 
   @override
