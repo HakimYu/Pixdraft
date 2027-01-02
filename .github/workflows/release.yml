@@ -257,6 +257,18 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+      - name: Prepare release and in-app notes
+        run: |
+          if [[ -f tool/release_notes.py ]]; then
+            python3 tool/release_notes.py "$TAG" "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"
+          else
+            # Older tags predate the versioned changelog.
+            notes="$RUNNER_TEMP/release-notes.md"
+            if ! gh release view "$TAG" --json body --jq '.body // ""' > "$notes"; then
+              gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$TAG" --jq '.body' > "$notes"
+            fi
+            printf 'Pixdraft %s，完整更新说明请查看 GitHub Release。\n' "$TAG" > "$RUNNER_TEMP/update-notes.txt"
+          fi
       - name: Sign packages and update manifest
         env:
           UPDATE_SIGNING_KEY_BASE64: ${{ secrets.UPDATE_SIGNING_KEY_BASE64 }}
@@ -288,11 +300,7 @@ jobs:
             --local-user "$linux_key" --armor --detach-sign dist/Pixdraft-linux-x64.deb
           gpg --batch --verify dist/Pixdraft-linux-x64.deb.asc dist/Pixdraft-linux-x64.deb
 
-          notes="$RUNNER_TEMP/release-notes.md"
-          if ! gh release view "$TAG" --json body --jq '.body // ""' > "$notes"; then
-            gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$TAG" --jq '.body' > "$notes"
-          fi
-          python3 tool/sign_update.py "$TAG" "$notes" --out dist --signing-dir "$signing_dir" \
+          python3 tool/sign_update.py "$TAG" "$RUNNER_TEMP/update-notes.txt" --out dist --signing-dir "$signing_dir" \
             --android dist/Pixdraft-android-arm64-v8a.apk \
             --android dist/Pixdraft-android-armeabi-v7a.apk \
             --android dist/Pixdraft-android-universal.apk \
