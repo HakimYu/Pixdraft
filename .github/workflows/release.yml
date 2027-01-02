@@ -88,6 +88,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Ensure unzip is available to Flutter in Git Bash
+        if: matrix.platform == 'windows'
+        run: |
+          if ! command -v unzip >/dev/null; then
+            choco install unzip -y --no-progress
+          fi
+          # Exercise the same extraction flags as flutter-action on a cache miss.
+          probe=$(mktemp -d)
+          git archive --format=zip -o "$probe/test.zip" HEAD pubspec.yaml
+          unzip -q -o "$probe/test.zip" -d "$probe/out"
+          test -s "$probe/out/pubspec.yaml"
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
